@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><title>Toucan Studio UI モック</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:#d9dbe0;color:#1d1d1f;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif}
+.mono{font-family:"SF Mono",Menlo,Consolas,monospace}
+h1{font-size:22px;margin:0 0 4px}
+.sub{font-size:14px;margin:0 0 4px}
+.dim{color:#6e6e73}
+.win{width:1320px;background:#fff;border:1px solid #c8c8cc;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.22);overflow:hidden;display:grid;grid-template-rows:52px auto 28px;margin:20px 0 28px}
+.tb{background:#f1f1f4;display:flex;align-items:center;justify-content:space-between;padding:0 16px}
+.tl{display:flex;align-items:center;gap:8px}
+.tl i{width:12px;height:12px;border-radius:50%;display:inline-block}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid #c8c8cc;background:#fff;border-radius:999px;padding:3px 12px;font-size:12px}
+.gd{width:8px;height:8px;border-radius:50%;background:#28c840;display:inline-block}
+.tag{display:inline-block;font-size:11px;border:1px solid #c8c8cc;border-radius:6px;padding:1px 7px;background:#fff;color:#6e6e73}
+.tag.or{background:#fff2e0;color:#c35f00;border:1px solid #e8b980;font-size:12px;padding:3px 10px}
+.tag.pu{background:#f0ecfd;color:#5b3fc4;border:1px solid #d6cdf5}
+.tag.gr{background:#e9e9ed;color:#6e6e73}
+.btn{font:inherit;font-size:13px;border:1px solid #c8c8cc;background:#fff;border-radius:7px;padding:4px 14px;color:#1d1d1f;display:inline-block;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.btn.p{background:#007aff;border:1px solid #007aff;color:#fff}
+.btn.sm{font-size:12px;padding:2px 10px}
+.btn.dis{opacity:.45}
+.tr-r{display:flex;align-items:center;gap:8px}
+.note{font-size:10.5px;color:#6e6e73}
+.body{display:grid;grid-template-columns:176px 1fr 360px}
+.nav{background:#f1f1f4;padding:16px 10px;display:flex;flex-direction:column;gap:2px}
+.nav h4{margin:0 0 6px 8px;font-size:11px;color:#6e6e73;font-weight:600}
+.ni{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:7px;color:#9a9aa1}
+.ni.on{background:#e6f0ff;color:#007aff;font-weight:600}
+.nf{margin-top:auto;font-size:11px;color:#6e6e73;padding:0 8px;line-height:1.6}
+.ctr{padding:20px 24px}
+.layers{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pill{border:1px solid #c8c8cc;border-radius:999px;padding:3px 12px;font-size:12.5px;background:#fff}
+.pill small{font-size:10px;color:#6e6e73}
+.pill.on{background:#007aff;border:1px solid #007aff;color:#fff}
+.pill.on small{color:#cfe4ff}
+.cv{width:712px;height:276px;margin:16px auto;background:#f7f7f9;border:1px solid #e4e4e8;border-radius:12px;padding:20px}
+.kb{position:relative;width:672px;height:236px}
+.k{position:absolute;width:48px;height:48px}
+.c{position:absolute;inset:3px;border-radius:7px;border:1px solid #cfcfd6;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.10);display:flex;align-items:center;justify-content:center;overflow:hidden}
+.c.tr{background:#f6f6f8;color:#a0a0a8}
+.c.ly{background:#f0ecfd;color:#5b3fc4;border:1px solid #d6cdf5}
+.c.ud{font-size:9px}
+.c.sel{background:#e6f0ff;border:2px dashed #007aff;box-shadow:0 0 0 3px rgba(0,122,255,.22);overflow:visible}
+.lb{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;text-align:center;max-width:100%}
+.m{font-size:14px;font-weight:600}
+.ud .m,.ud .s{font-size:8px;letter-spacing:-.2px;font-weight:500;line-height:1.15}
+.ud .s{color:#1d1d1f}
+.ly .m{font-size:12px}
+.s{font-size:9.5px;color:#6e6e73;font-weight:400;margin-top:2px}
+.ly .s{color:#5b3fc4;font-size:9px}
+.s.pl{color:#5b3fc4;font-size:8.5px;font-weight:600}
+.sel .s{color:#6e6e73;font-size:9px}
+.dot{position:absolute;right:3px;top:3px;width:7px;height:7px;border-radius:50%;background:#c35f00}
+.sel .dot{display:none}
+.lg{display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:11.5px;color:#6e6e73}
+.lg span.i{display:inline-flex;align-items:center;gap:6px}
+.sw{width:26px;height:26px;border-radius:6px;border:1px solid #cfcfd6;background:#fff;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:#1d1d1f;line-height:1;box-shadow:0 1px 2px rgba(0,0,0,.10)}
+.sw small{font-size:7px;color:#6e6e73;font-weight:400}
+.sw.ly{background:#f0ecfd;color:#5b3fc4;border:1px solid #d6cdf5;font-size:8px}
+.sw.tr{background:#f6f6f8;color:#a0a0a8}
+.sw.dr{border:1.5px dashed #007aff;background:#e6f0ff}
+.od{width:9px;height:9px;border-radius:50%;background:#c35f00;display:inline-block}
+.ins{background:#fbfbfd;padding:16px;font-size:12px;display:flex;flex-direction:column;gap:9px}
+.hd{display:flex;align-items:center;gap:8px}
+.hd b{font-size:16px}
+.hd .sp{margin-left:auto;display:flex;gap:6px}
+.sec{font-size:11px;font-weight:600;color:#6e6e73;margin:2px 0 0}
+dl{margin:0;display:grid;grid-template-columns:48px 1fr;gap:1px 8px;font-size:12px}
+dt{color:#6e6e73}dd{margin:0}
+.tg{display:flex;flex-wrap:wrap;gap:5px}
+.tg span{border:1px solid #c8c8cc;border-radius:999px;padding:1px 10px;font-size:11.5px;background:#fff}
+.tg span.on{background:#007aff;border:1px solid #007aff;color:#fff}
+.mods{display:flex;align-items:center;gap:6px}
+.md{width:50px;height:46px;border:1px solid #c8c8cc;border-radius:8px;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15}
+.md b{font-size:17px;font-weight:500}.md small{font-size:9px;color:#6e6e73}
+.md.on{background:#e6f0ff;border:1px solid #007aff;color:#007aff}.md.on small{color:#007aff}
+.seg{display:inline-flex;border:1px solid #c8c8cc;border-radius:7px;overflow:hidden;margin-left:6px;background:#fff}
+.seg span{padding:4px 12px;font-size:12px}.seg span.on{background:#e6f0ff;color:#007aff;font-weight:600}
+.sr{display:flex;align-items:center;gap:6px;border:1px solid #c8c8cc;border-radius:7px;padding:3px 8px;background:#fff}
+.sr .x{margin-left:auto;color:#6e6e73}
+.tg.sm span{font-size:10.5px;padding:0 8px}
+.lst{border:1px solid #d6d6db;border-radius:8px;background:#fff;overflow:hidden}
+.rw{height:32px;display:flex;align-items:center;gap:8px;padding:0 8px}
+.rw.on{background:#e6f0ff}
+.rw .mono{margin-left:auto;font-size:10.5px;color:#6e6e73}
+.prev{border:1px solid #d6d6db;border-radius:8px;background:#f4f4f7;padding:8px;display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap}
+.prev .sw{width:38px;height:38px;font-size:12px}
+.prev .nm{width:100%;text-align:center;font-size:12px}
+.acts{display:flex;justify-content:flex-end;gap:8px}
+kbd{font:10px "SF Mono",Menlo,Consolas,monospace;border:1px solid #c8c8cc;border-radius:4px;padding:0 4px;background:#f6f6f8;color:#6e6e73;margin-left:4px}
+.btn.p kbd{background:rgba(255,255,255,.2);border:1px solid rgba(255,255,255,.6);color:#fff}
+.sb{background:#f1f1f4;display:flex;justify-content:space-between;align-items:center;padding:0 16px;font-size:11px;color:#6e6e73}
+h2{font-size:16px;margin:0 0 12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,420px));gap:16px}
+.card{background:#fff;border:1px solid #c8c8cc;border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:10px;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.card h3{margin:0;font-size:13px}
+.card p{margin:0;font-size:11.5px;color:#6e6e73}
+.empty{text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px}
+.ic{width:56px;height:56px;border-radius:50%;background:#ececf0;display:flex;align-items:center;justify-content:center;font-size:26px}
+.al{border-radius:8px;padding:10px 12px;font-size:12px}
+.al b{display:block;margin-bottom:2px}
+.al.w{background:#fff2e0;border:1px solid #c35f00;color:#7a3c00}
+.al.e{background:#fdecec;border:1px solid #c62828;color:#8e1c1c}
+.mrow{display:flex;gap:3px;align-items:center}
+.mk{width:22px;height:22px;border-radius:4px;border:1px solid #cfcfd6;background:#fff;font-size:10px;display:inline-flex;align-items:center;justify-content:center}
+.mk.hl{background:#c35f00;border:1px solid #c35f00;color:#fff;font-weight:700}
+.mt{display:flex;align-items:center;gap:8px;background:#f1f1f4;border-radius:8px;padding:8px 10px}
+.sp2{width:16px;height:16px;border-radius:50%;border:2px solid #d0d0d6;border-color:#007aff #d0d0d6 #d0d0d6 #d0d0d6;display:inline-block}
+.dlg{background:#fff;border:1px solid #c8c8cc;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:16px;display:flex;flex-direction:column;gap:8px}
+.dlg b{font-size:14px}.dlg p{margin:0;font-size:12px;color:#1d1d1f}
+.foot{font-size:12px;color:#6e6e73;margin-top:24px}
+</style></head><body>
+<h1>Toucan Studio UI モック</h1>
+<p class="sub">キー割り当て画面 — BASE レイヤー・キー1選択中・割り当てピッカー展開（未保存の変更あり）</p>
+<p class="dim" style="margin:0">設計仕様は <span class="mono">ui-spec.md</span> を参照。</p>
+<div class="win">
+<div class="tb"><div class="tl"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><b style="font-size:13px;margin-left:8px">Toucan Studio</b></div>
+<span class="chip"><span class="gd"></span>Toucan ・ 接続中 ・ 解除済み</span>
+<div class="tr-r"><span class="tag or">● 未保存の変更あり</span><span class="btn" title="再読み込み">↻</span><span class="btn">破棄</span><span class="btn p">保存</span><span class="note">保存後は取り消せません</span></div></div>
+<div class="body">
+<div class="nav"><h4>編集</h4><div class="ni on">⌨ キー割り当て</div><div class="ni">同時押し<span class="tag gr">準備中</span></div><div class="ni">マクロ<span class="tag gr">準備中</span></div><div class="ni">タッチパッド<span class="tag gr">準備中</span></div>
+<div class="nf">接続先<br><b style="color:#1d1d1f;font-weight:600">Toucan（Bluetooth）</b><br>Studio: 解除済み</div></div>
+<div class="ctr"><div class="layers"><span class="pill on"><small>0</small> BASE</span><span class="pill"><small>1</small> QWRT</span><span class="pill"><small>2</small> NUM</span><span class="pill"><small>3</small> NAV</span><span class="pill"><small>4</small> APL</span><span class="pill"><small>5</small> CTRL</span><span class="pill"><small>6</small> ADJ</span><span class="pill"><small>7</small> SET</span><span class="pill"><small>8</small> APLF</span><span class="pill"><small>9</small> CTLF</span><span class="note" style="margin-left:auto">⌘0–⌘9 で切替</span></div>
+<div class="cv"><div class="kb">
+<div class="k" style="left:0px;top:17.76px;"><div class="c tr sel" title="キー 1: 透過（下書き: Shift+Command+4）"><div class="lb" style=""><span class="m" style="font-size:13px">⇧⌘4</span><span class="s">▽→</span></div></div></div>
+<div class="k" style="left:48px;top:17.76px;"><div class="c" title="キー 2: Q"><div class="lb" style=""><span class="m">Q</span></div></div></div>
+<div class="k" style="left:96px;top:5.76px;"><div class="c" title="キー 3: L"><div class="lb" style=""><span class="m">L</span></div></div></div>
+<div class="k" style="left:144px;top:0px;"><div class="c" title="キー 4: U"><div class="lb" style=""><span class="m">U</span></div></div></div>
+<div class="k" style="left:192px;top:5.76px;"><div class="c" title="キー 5: ,"><div class="lb" style=""><span class="m">,</span></div></div></div>
+<div class="k" style="left:240px;top:11.52px;"><div class="c" title="キー 6: ."><div class="lb" style=""><span class="m">.</span></div></div></div>
+<div class="k" style="left:384px;top:11.52px;"><div class="c" title="キー 7: F"><div class="lb" style=""><span class="m">F</span></div></div></div>
+<div class="k" style="left:432px;top:5.76px;"><div class="c" title="キー 8: W"><div class="lb" style=""><span class="m">W</span></div></div></div>
+<div class="k" style="left:480px;top:0px;"><div class="c" title="キー 9: R"><div class="lb" style=""><span class="m">R</span></div></div></div>
+<div class="k" style="left:528px;top:5.76px;"><div class="c" title="キー 10: Y"><div class="lb" style=""><span class="m">Y</span></div></div></div>
+<div class="k" style="left:576px;top:17.76px;"><div class="c" title="キー 11: P"><div class="lb" style=""><span class="m">P</span></div></div></div>
+<div class="k" style="left:624px;top:17.76px;"><div class="c tr" title="キー 12: 透過"><div class="lb" style=""><span class="m">▽</span></div></div></div>
+<div class="k" style="left:0px;top:65.76px;"><div class="c ly" title="キー 13: Momentary Layer — SET（押している間）"><div class="lb" style=""><span class="m">SET</span><span class="s">押す間</span></div></div></div>
+<div class="k" style="left:48px;top:65.76px;"><div class="c" title="キー 14: E"><div class="lb" style=""><span class="m">E</span></div></div></div>
+<div class="k" style="left:96px;top:53.76px;"><div class="c" title="キー 15: homerow_mods — 長押し Left Control / タップ I"><div class="lb" style=""><span class="m">I</span><span class="s">⌃</span></div></div></div>
+<div class="k" style="left:144px;top:48px;"><div class="c" title="キー 16: homerow_mods — 長押し Left Option / タップ A"><div class="lb" style=""><span class="m">A</span><span class="s">⌥</span></div></div></div>
+<div class="k" style="left:192px;top:53.76px;"><div class="c" title="キー 17: homerow_mods — 長押し Left Shift / タップ O"><div class="lb" style=""><span class="m">O</span><span class="s">⇧</span></div></div></div>
+<div class="k" style="left:240px;top:59.52px;"><div class="c" title="キー 18: homerow_mods — 長押し Left Command / タップ -"><div class="lb" style=""><span class="m">-</span><span class="s">⌘</span></div></div></div>
+<div class="k" style="left:384px;top:59.52px;"><div class="c" title="キー 19: homerow_mods — 長押し Left Command / タップ K"><div class="lb" style=""><span class="m">K</span><span class="s">⌘</span></div></div></div>
+<div class="k" style="left:432px;top:53.76px;"><div class="c" title="キー 20: homerow_mods — 長押し Right Shift / タップ T"><div class="lb" style=""><span class="m">T</span><span class="s">右⇧</span></div></div></div>
+<div class="k" style="left:480px;top:48px;"><div class="c" title="キー 21: homerow_mods — 長押し Right Option / タップ N"><div class="lb" style=""><span class="m">N</span><span class="s">右⌥</span></div></div></div>
+<div class="k" style="left:528px;top:53.76px;"><div class="c" title="キー 22: homerow_mods — 長押し Right Control / タップ S"><div class="lb" style=""><span class="m">S</span><span class="s">右⌃</span></div></div></div>
+<div class="k" style="left:576px;top:65.76px;"><div class="c" title="キー 23: H"><div class="lb" style=""><span class="m">H</span></div></div></div>
+<div class="k" style="left:624px;top:65.76px;"><div class="c ly" title="キー 24: Momentary Layer — SET（押している間）"><div class="lb" style=""><span class="m">SET</span><span class="s">押す間</span></div></div></div>
+<div class="k" style="left:0px;top:113.76px;"><div class="c tr" title="キー 25: 透過"><div class="lb" style=""><span class="m">▽</span></div></div></div>
+<div class="k" style="left:48px;top:113.76px;"><div class="c" title="キー 26: Z"><div class="lb" style=""><span class="m">Z</span></div></div></div>
+<div class="k" style="left:96px;top:101.76px;"><div class="c" title="キー 27: X"><div class="lb" style=""><span class="m">X</span></div></div></div>
+<div class="k" style="left:144px;top:96px;"><div class="c" title="キー 28: C"><div class="lb" style=""><span class="m">C</span></div></div></div>
+<div class="k" style="left:192px;top:101.76px;"><div class="c" title="キー 29: V"><div class="lb" style=""><span class="m">V</span></div></div></div>
+<div class="k" style="left:240px;top:107.52px;"><div class="c" title="キー 30: ;"><div class="lb" style=""><span class="m">;</span></div></div></div>
+<div class="k" style="left:384px;top:107.52px;"><div class="c" title="キー 31: G"><div class="lb" style=""><span class="m">G</span></div></div></div>
+<div class="k" style="left:432px;top:101.76px;"><div class="c" title="キー 32: D"><div class="lb" style=""><span class="m">D</span></div></div></div>
+<div class="k" style="left:480px;top:96px;"><div class="c" title="キー 33: M"><div class="lb" style=""><span class="m">M</span></div></div></div>
+<div class="k" style="left:528px;top:101.76px;"><div class="c" title="キー 34: J"><div class="lb" style=""><span class="m">J</span></div></div></div>
+<div class="k" style="left:576px;top:113.76px;"><div class="c" title="キー 35: B"><div class="lb" style=""><span class="m">B</span></div></div></div>
+<div class="k" style="left:624px;top:113.76px;"><div class="c" title="キー 36: Escape（未保存）"><i class="dot"></i><div class="lb" style=""><span class="m">esc</span></div></div></div>
+<div class="k" style="left:168px;top:149.76px;"><div class="c ud" title="キー 37: tap_dance_ctrl"><div class="lb" style=""><span class="m">tap_dance</span><span class="s">_ctrl</span></div></div></div>
+<div class="k" style="left:216px;top:149.76px;transform-origin:0px 48px;transform:rotate(12deg);"><div class="c" title="キー 38: Layer-Tap — 長押し NAV / タップ Backspace"><div class="lb" style="transform:rotate(-12deg);"><span class="m">⌫</span><span class="s pl">NAV</span></div></div></div>
+<div class="k" style="left:263.04px;top:157.44px;transform-origin:0px 50.4px;transform:rotate(24deg);"><div class="c" title="キー 39: homerow_mods — 長押し Left Command / タップ Space"><div class="lb" style="transform:rotate(-24deg);"><span class="m">␣</span><span class="s">⌘</span></div></div></div>
+<div class="k" style="left:360.96px;top:157.44px;transform-origin:48px 50.4px;transform:rotate(-24deg);"><div class="c" title="キー 40: homerow_mods — 長押し Right Command / タップ Enter"><div class="lb" style="transform:rotate(24deg);"><span class="m">↩</span><span class="s">右⌘</span></div></div></div>
+<div class="k" style="left:408px;top:149.76px;transform-origin:48px 48px;transform:rotate(-12deg);"><div class="c" title="キー 41: Layer-Tap — 長押し NUM / タップ Tab"><div class="lb" style="transform:rotate(12deg);"><span class="m">⇥</span><span class="s pl">NUM</span></div></div></div>
+<div class="k" style="left:456px;top:149.76px;"><div class="c ud" title="キー 42: tap_dance_ctrl"><div class="lb" style=""><span class="m">tap_dance</span><span class="s">_ctrl</span></div></div></div>
+</div></div>
+<div class="lg"><span class="i"><span class="sw">A</span>通常</span><span class="i"><span class="sw">A<small>⌥</small></span>上=タップ・下=長押し</span><span class="i"><span class="sw ly">NAV</span>レイヤー</span><span class="i"><span class="sw tr">▽</span>透過</span><span class="i"><span class="sw tr">—</span>なし</span><span class="i"><span class="od"></span>未保存の変更（このセッションで反映）</span><span class="i"><span class="sw dr"></span>下書き（未反映）</span></div></div>
+<div class="ins">
+<div class="hd"><b>キー 1</b><span class="dim">左手・上段・外側</span><span class="tag pu">BASE</span><span class="sp"><span class="btn sm">コピー</span><span class="btn sm">貼り付け</span></span></div>
+<div class="sec">現在の割り当て</div>
+<dl><dt>種別</dt><dd>透過</dd><dt>動作</dt><dd>Transparent</dd><dt>説明</dt><dd>下のレイヤーの割り当てを使う</dd></dl>
+<div class="sec">割り当てを選ぶ</div>
+<div class="tg"><span class="">キー</span><span class="on">ショートカット</span><span class="">レイヤー</span><span class="">Mod-Tap</span><span class="">特殊</span><span class="">透過・なし</span><span class="">ユーザー定義</span></div>
+<div class="sec">修飾キー</div>
+<div class="mods"><div class="md"><b>⌃</b><small>Control</small></div><div class="md"><b>⌥</b><small>Option</small></div><div class="md on"><b>⇧</b><small>Shift</small></div><div class="md on"><b>⌘</b><small>Command</small></div><span class="seg"><span class="on">左</span><span>右</span></span></div>
+<div class="sec">キー</div>
+<div class="sr"><span>⌕</span><span>4</span><span class="x">×</span></div>
+<div class="tg sm"><span class="">すべて</span><span class="">文字</span><span class="on">数字</span><span class="">記号</span><span class="">編集・移動</span><span class="">修飾</span><span class="">ファンクション</span><span class="">メディア</span><span class="">日本語入力</span><span class="">テンキー</span></div>
+<div class="lst"><div class="rw on"><span class="sw">4</span><span>4 と $</span><span class="mono">NUMBER_4</span></div><div class="rw"><span class="sw">$</span><span>ドル記号</span><span class="mono">DOLLAR</span></div><div class="rw"><span class="sw">F4</span><span>ファンクション 4</span><span class="mono">F4</span></div><div class="rw"><span class="sw">4</span><span>テンキー 4</span><span class="mono">KP_NUMBER_4</span></div></div>
+<div class="note">↑↓ で移動 ・ ⏎ で選択 ・ ダブルクリックで即反映</div>
+<div class="prev"><span class="sw tr">▽</span><span>→</span><span class="sw dr">⇧⌘4</span><span class="nm">Shift + Command + 4</span></div>
+<div class="note">反映するとすぐキーボードで使えます。保存するまでは再起動で元に戻ります。</div>
+<div class="acts"><span class="btn">取り消し<kbd>esc</kbd></span><span class="btn p">キーボードに反映<kbd>⏎</kbd></span></div>
+</div></div>
+<div class="sb"><span>Toucan · Bluetooth · 解除済み</span><span>14:32 に読み込み</span><span>キー 16: homerow_mods — 長押し Left Option / タップ A</span></div>
+</div>
+<h2>その他の状態</h2>
+<div class="cards">
+<div class="card"><h3>未接続</h3><div class="empty"><span class="ic">⌨</span><b>Toucan に接続していません</b><p>Mac の Bluetooth 設定でペアリングし、システム設定 › プライバシーとセキュリティ › Bluetooth で端末アプリを許可してください。</p><span class="btn">再試行</span></div></div>
+<div class="card"><h3>ロック中</h3><div class="al w"><b>キーボード側で編集が許可されていません</b>最上段の左端2キーと右端2キーを同時に押してから、再読み込みしてください。</div><div class="mrow"><span class="mk hl" style="">0</span><span class="mk hl" style="">1</span><span class="mk" style=""></span><span class="mk" style=""></span><span class="mk" style=""></span><span class="mk" style=""></span><span class="mk" style="margin-left:14px;"></span><span class="mk" style=""></span><span class="mk" style=""></span><span class="mk" style=""></span><span class="mk hl" style="">10</span><span class="mk hl" style="">11</span></div><div><span class="btn">再読み込み</span></div><p>解除キーは現行の keymap 設定による</p></div>
+<div class="card"><h3>通信エラー</h3><div class="al e">通信できませんでした（タイムアウト）。表示は 14:32 時点の内容です。書き込みは止めています。</div><div><span class="btn">再読み込み</span></div><div class="mt"><span class="tag gr">読み取り専用</span><span class="btn dis">破棄</span><span class="btn p dis">保存</span></div><p>別の Studio クライアントで同時に編集していないか確認してください</p></div>
+<div class="card"><h3>通信中</h3><div class="mt"><span class="chip"><span class="sp2"></span>通信中…</span><span class="btn p dis">書き込み中…</span></div><p>通信中は書き込み操作をすべて無効化。表示は直前の内容を保つ</p></div>
+<div class="card"><h3>保存確認ダイアログ</h3><div class="dlg"><b>キーボードに保存しますか？</b><p>保存すると再起動後も残ります。保存後は「破棄」で元に戻せません。</p><div class="acts"><span class="btn">キャンセル</span><span class="btn p">保存</span></div></div></div>
+</div>
+<p class="foot">キー位置は実機が返す物理レイアウト（toucan.dtsi default_layout）を 1キー=48px で描画。親指内側4キーは ±12°/±24° 回転。キャップ文字は回転させない</p>
+</body></html>

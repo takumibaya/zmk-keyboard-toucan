@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- @VERSION@ is replaced by build-macos-app.sh with the version in studio/app/Cargo.toml. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ja</string>
+    <key>CFBundleExecutable</key>
+    <string>toucan-studio</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.takumi.toucan-studio</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Toucan Studio</string>
+    <key>CFBundleDisplayName</key>
+    <string>Toucan Studio</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <!-- A conservative floor; the GPUI platform code the app uses mentions macOS 12 and has optional macOS 14+ paths. -->
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <!-- Without this key macOS terminates the app the first time it uses CoreBluetooth. -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Toucan Studio は、Bluetooth で接続したキーボード（Toucan）のキー割り当てや設定を読み書きするために Bluetooth を使います。</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>Toucan Studio は、Bluetooth で接続したキーボード（Toucan）のキー割り当てや設定を読み書きするために Bluetooth を使います。</string>
+</dict>
+</plist>

@@ -1,0 +1,12 @@
+[package]
+name = "toucan-studio-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+zmk-studio-api = { version = "=0.6.1", default-features = false, features = ["ble"] }
+serde_json = "1"
+
+[patch.crates-io]
+zmk-studio-api = { path = "vendor/zmk-studio-api" }
