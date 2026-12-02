@@ -1141,6 +1141,19 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Shows another tab with whatever the draft already holds for it. Never a change of the key by itself.
+    pub fn switch_kind(&mut self, kind: Kind, custom_default: Option<i32>) {
+        // Shortcut with no modifiers yet would collapse back to Key; keep one so the tab stays selected.
+        if kind == Kind::Shortcut && self.mods == 0 {
+            self.mods = 0x08;
+        }
+        self.kind = kind;
+        self.slot = Slot::Main;
+        if kind == Kind::Custom && self.custom.is_none() {
+            self.custom = custom_default;
+        }
+    }
+
     pub fn new(kind: Kind) -> Self {
         Self {
             kind,
@@ -1506,6 +1519,44 @@ mod tests {
         let (text, size) = fit_caption("⌃⌥⇧⌘R", 38.0, 13.0, 11.0);
         assert_eq!(size, 11.0);
         assert!(text.ends_with('…') && text.chars().count() < 5);
+    }
+
+    #[test]
+    fn switching_tabs_keeps_what_the_key_has_and_adds_nothing_by_itself() {
+        let catalog = crate::demo::catalog();
+        // A plain key "Q": the Key tab shows it; other tabs start empty, so there is nothing to stage from them.
+        let mut d = Draft::from_assignment(&Assignment::Key(HidUsage::from_encoded(0x07_0014)));
+        let shown = d.assignment(&catalog);
+        assert!(shown.is_some());
+        d.switch_kind(Kind::Layer, None);
+        assert_eq!(d.assignment(&catalog), None, "no layer picked: nothing to stage");
+        d.switch_kind(Kind::Shortcut, None);
+        assert_eq!(d.assignment(&catalog).is_some(), true, "Q with the default modifier is only previewed");
+        assert_eq!(d.mods, 0x08);
+        d.switch_kind(Kind::Key, None);
+        d.mods = 0;
+        assert_eq!(d.assignment(&catalog), shown, "back on the Key tab the key's own value shows again");
+        // The Transparency tab on a key that is not transparent only previews (the footer compares with the key).
+        d.switch_kind(Kind::Transparency, None);
+        assert_eq!(d.assignment(&catalog), Some(Assignment::Transparent));
+    }
+
+    #[test]
+    fn a_pick_only_reaches_the_drafts_once_every_needed_input_is_there() {
+        let catalog = crate::demo::catalog();
+        let mut layer = Draft::new(Kind::Layer);
+        assert_eq!(layer.assignment(&catalog), None, "no layer chosen yet");
+        let mut mod_tap = Draft::new(Kind::ModTap);
+        assert_eq!(mod_tap.assignment(&catalog), None);
+        mod_tap.toggle_modifier(0x01);
+        assert_eq!(mod_tap.assignment(&catalog), None, "the tap key is still missing");
+        mod_tap.set_key(HidUsage::from_encoded(0x07_0004));
+        assert!(mod_tap.assignment(&catalog).is_some());
+        let mut shortcut = Draft::new(Kind::Shortcut);
+        shortcut.mods = 0x08;
+        assert_eq!(shortcut.assignment(&catalog), None, "a shortcut needs its key");
+        layer.layer = Some(1);
+        assert!(layer.assignment(&catalog).is_some());
     }
 
     #[test]

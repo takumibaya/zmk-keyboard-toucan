@@ -13,6 +13,43 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
 use gpui_kit::*;
+
+actions!(toucan_studio, [Quit]);
+
+/// The question shown before the app or a window closes while something would be lost.
+fn confirm_discard(window: &mut Window, cx: &mut App, then: impl Fn(&mut Window, &mut App) + 'static) {
+    let then = std::rc::Rc::new(then);
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let then = then.clone();
+        dialog
+            .title("保存せずに閉じますか？")
+            .description("未適用の下書きは失われます。適用済みの未保存の変更（キー割り当て・同時押し・マクロ・タッチパッド・タップ・外周スクロール）は、キーボードの電源を切るまで有効で、再起動で元に戻ります。")
+            .show_cancel(true)
+            .ok_text("閉じる")
+            .cancel_text("キャンセル")
+            .on_ok(move |_, window, cx| {
+                then(window, cx);
+                true
+            })
+    });
+}
+
+fn has_unsaved(editor: &WeakEntity<Editor>, cx: &App) -> bool {
+    editor.read_with(cx, |e, _| e.snapshot.as_ref().is_some_and(|s| s.dirty) || !e.drafts.is_empty() || e.ext_unsaved() != 0).unwrap_or(false)
+}
+
+/// ⌘Q (Ctrl+Q elsewhere) and the app menu's 終了: asks first when something would be lost, then quits the app.
+fn request_quit(handle: &AnyWindowHandle, editor: &WeakEntity<Editor>, cx: &mut App) {
+    if !has_unsaved(editor, cx) {
+        cx.quit();
+        return;
+    }
+    _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        confirm_discard(window, cx, |_, cx| cx.quit());
+        window.refresh();
+    });
+}
 use ext_model::{ComboEdit, Ext, ExtDone, ExtOp, PField};
 use model::{decode, DraftEdit, Drafts, Space, SpaceAdd, plan_board_drop, send_all, Assignment, BehaviorInfo, Catalog, Draft, Kind, ParamKind, Slot, Snapshot, param_kind};
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
@@ -327,6 +364,8 @@ pub struct Editor {
     pub drafts: Drafts,
     /// Earlier draft states, newest last, for ⌘Z.
     pub drafts_undo: Vec<Vec<DraftEdit>>,
+    /// The key whose picker edits are being merged into one undo step (consecutive modifier toggles).
+    pub auto_key: Option<(u32, usize)>,
     /// While a board key is dragged: where it started (to show ⇄ on both keys).
     pub swap_from: Option<usize>,
     worker: Option<std::sync::mpsc::Sender<Job>>,
@@ -769,6 +808,7 @@ impl Editor {
 
     pub fn select(&mut self, position: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = position;
+        self.auto_key = None;
         self.notice = None;
         self.reset_draft();
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -794,10 +834,44 @@ impl Editor {
     }
 
     pub fn edit_draft(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Draft)) {
+        self.edit_draft_with(false, cx, edit);
+    }
+
+    /// Edits the picker's draft and, once it is a complete assignment that differs from the key's, stages it right
+    /// away (no button). `coalesce`: consecutive edits of the same key become one undo step (modifier toggles).
+    pub fn edit_draft_with(&mut self, coalesce: bool, cx: &mut Context<Self>, edit: impl FnOnce(&mut Draft)) {
         if let Some(draft) = self.draft.as_mut() {
             edit(draft);
         }
+        self.auto_stage(coalesce);
         cx.notify();
+    }
+
+    fn auto_stage(&mut self, coalesce: bool) {
+        if self.picker_target != PickerTarget::Key {
+            return;
+        }
+        let (Some(position), Some(layer_id), Some(snapshot), Some(assignment)) = (self.selected, self.layer_id(), self.snapshot.as_ref(), self.pending()) else { return };
+        let Ok(binding) = assignment.to_binding(&snapshot.catalog) else { return };
+        let on_device = snapshot.binding(self.layer, position);
+        if !coalesce || self.auto_key != Some((layer_id, position)) {
+            self.push_undo();
+        }
+        self.drafts.stage(layer_id, position, binding, on_device);
+        self.auto_key = coalesce.then_some((layer_id, position));
+        self.notice = None;
+    }
+
+    /// 「この下書きを取り消す」: the key goes back to the keyboard's value.
+    pub fn discard_key_draft(&mut self, cx: &mut Context<Self>) {
+        let (Some(layer_id), Some(position)) = (self.layer_id(), self.selected) else { return };
+        if self.drafts.get(layer_id, position).is_some() {
+            self.push_undo();
+            self.drafts.remove(layer_id, position);
+            self.notice = None;
+            self.reset_draft();
+            cx.notify();
+        }
     }
 
     pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -806,17 +880,11 @@ impl Editor {
             return;
         }
         let custom_default = self.catalog().and_then(|c| c.customs().next().map(|b| b.id));
-        self.edit_draft(cx, |d| {
-            // Shortcut with no modifiers yet would collapse back to Key; keep one so the tab stays selected.
-            if kind == Kind::Shortcut && d.mods == 0 {
-                d.mods = 0x08;
-            }
-            d.kind = kind;
-            d.slot = Slot::Main;
-            if kind == Kind::Custom && d.custom.is_none() {
-                d.custom = custom_default;
-            }
-        });
+        // Only the tab changes: nothing is staged until the user picks or changes something inside it.
+        if let Some(draft) = self.draft.as_mut() {
+            draft.switch_kind(kind, custom_default);
+        }
+        cx.notify();
         self.cursor = 0;
         self.scroll_list_to_chosen(cx);
     }
@@ -1024,13 +1092,12 @@ impl Editor {
             self.commit_picker(cx);
             return;
         }
-        let (Some(position), Some(snapshot), Some(assignment)) = (self.selected, self.snapshot.as_ref(), self.pending()) else { return };
-        match assignment.to_binding(&snapshot.catalog) {
-            Ok(binding) => self.stage(position, binding, cx),
-            Err(message) => {
-                self.notice = Some(message);
-                cx.notify();
-            }
+        // Picks reach the drafts as they are made; this only reports an assignment the keyboard cannot take.
+        if let (Some(snapshot), Some(assignment)) = (self.snapshot.as_ref(), self.pending())
+            && let Err(message) = assignment.to_binding(&snapshot.catalog)
+        {
+            self.notice = Some(message);
+            cx.notify();
         }
     }
 
@@ -1072,6 +1139,7 @@ impl Editor {
 
     /// Drops every staged draft (local only, no confirmation needed: nothing was sent).
     pub fn push_undo(&mut self) {
+        self.auto_key = None;
         model::push_snapshot(&mut self.drafts_undo, &self.drafts.items, 30);
     }
 
@@ -1079,6 +1147,7 @@ impl Editor {
     pub fn undo_drafts(&mut self, cx: &mut Context<Self>) {
         if let Some(items) = self.drafts_undo.pop() {
             self.drafts.items = items;
+            self.auto_key = None;
             self.notice = Some("直前の下書きの変更を元に戻しました".into());
             self.reset_draft();
             cx.notify();
@@ -1737,6 +1806,22 @@ impl Editor {
     }
 }
 
+/// The macOS menu bar: the app menu with 終了 ⌘Q, and 編集 so ⌘X/⌘C/⌘V/⌘A/⌘Z reach the text fields.
+fn app_menus() -> Vec<Menu> {
+    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, Undo};
+    vec![
+        Menu::new("Toucan Studio").items([MenuItem::os_submenu("サービス", SystemMenuType::Services), MenuItem::separator(), MenuItem::action("Toucan Studio を終了", Quit)]),
+        Menu::new("編集").items([
+            MenuItem::os_action("取り消す", Undo, OsAction::Undo),
+            MenuItem::separator(),
+            MenuItem::os_action("カット", Cut, OsAction::Cut),
+            MenuItem::os_action("コピー", Copy, OsAction::Copy),
+            MenuItem::os_action("ペースト", Paste, OsAction::Paste),
+            MenuItem::os_action("すべてを選択", SelectAll, OsAction::SelectAll),
+        ]),
+    ]
+}
+
 fn usage() -> ! {
     eprintln!("Usage: toucan-studio [<device-id>]   (引数なしなら、アプリ内で接続先を選ぶ)\n       toucan-studio --demo   (実機の配置とキーマップ相当のデータで表示。Bluetooth不使用・書き込み無効)\n       toucan-studio --demo-no-ext   (同上。独自RPC非対応ファームの見え方)");
     std::process::exit(2);
@@ -1757,7 +1842,7 @@ fn main() {
             window_min_size: Some(size(px(1100.), px(700.))),
             ..gpui_kit::component::TitleBar::window_options()
         };
-        let (_, view) = open_window(options, cx, |window, cx| {
+        let (window_handle, view) = open_window(options, cx, |window, cx| {
             let input = |cx: &mut App, window: &mut Window, placeholder: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             let search = input(cx, window, "キーを検索（例: 4、enter、かな、F12）");
             let amount = input(cx, window, "移動量・スクロール量（数値）");
@@ -1844,6 +1929,7 @@ fn main() {
                     copied: None,
                     drafts: Drafts::default(),
                     drafts_undo: Vec::new(),
+                    auto_key: None,
                     swap_from: None,
                     worker: (!demo).then(spawn_worker),
                     notice: None,
@@ -1929,28 +2015,25 @@ fn main() {
                 editor
             });
             let weak = editor.downgrade();
+            let for_close = weak.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                let dirty = weak.read_with(cx, |e, _| e.snapshot.as_ref().is_some_and(|s| s.dirty) || !e.drafts.is_empty() || e.ext_unsaved() != 0).unwrap_or(false);
+                let dirty = has_unsaved(&for_close, cx);
                 if dirty {
-                    window.open_alert_dialog(cx, |dialog, _, _| {
-                        dialog
-                            .title("保存せずに閉じますか？")
-                            .description("未適用の下書きは失われます。適用済みの未保存の変更（キー割り当て・同時押し・マクロ・タッチパッド）は、キーボードの電源を切るまで有効で、再起動で元に戻ります。")
-                            .show_cancel(true)
-                            .ok_text("閉じる")
-                            .cancel_text("キャンセル")
-                            .on_ok(|_, window, _| {
-                                window.remove_window();
-                                true
-                            })
-                    });
+                    confirm_discard(window, cx, |window, _| window.remove_window());
                 }
                 !dirty
             });
             editor
         })
         .expect("Failed to open Toucan Studio");
-        _ = view;
+        let editor_for_quit = view.downgrade();
+        // Deferred: the action runs while the window is being updated, and the dialog needs to update it too.
+        cx.on_action(move |_: &Quit, cx| {
+            let editor = editor_for_quit.clone();
+            cx.defer(move |cx| request_quit(&window_handle, &editor, cx));
+        });
+        cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
+        cx.set_menus(app_menus());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

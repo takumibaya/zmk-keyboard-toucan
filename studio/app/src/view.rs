@@ -219,12 +219,42 @@ fn scale_about(pts: &[[f32; 2]; 4], factor_px: f32, unit: f32) -> [[f32; 2]; 4] 
 }
 
 /// Drag preview: the same keycap look as the tile (or nothing when the drag carries nothing).
-struct Ghost(Option<Cap>);
+///
+/// GPUI puts a drag preview at `pointer − cursor_offset`, where the offset is measured from the element that started
+/// the drag. A key on the board is not an element (the whole board is one), so that origin is the board's corner and
+/// the preview would trail the pointer by the key's position on the board. `centered` carries the offset so the
+/// preview can cancel it and sit with its centre under the pointer, whichever key (rotated or not) was grabbed.
+struct Ghost {
+    cap: Option<Cap>,
+    centered: Option<Point<Pixels>>,
+}
+
+const GHOST_SIZE: f32 = 44.0;
+
+/// How far to move a preview so that its centre is at the pointer, given GPUI's `cursor_offset`.
+fn ghost_shift(cursor_offset: Point<Pixels>) -> (f32, f32) {
+    (f32::from(cursor_offset.x) - GHOST_SIZE / 2.0, f32::from(cursor_offset.y) - GHOST_SIZE / 2.0)
+}
+
+impl Ghost {
+    fn new(cap: Option<Cap>) -> Self {
+        Self { cap, centered: None }
+    }
+}
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        match &self.0 {
-            Some(cap) => swatch(cap, 44.0, false).opacity(0.92).into_any_element(),
+        match &self.cap {
+            Some(cap) => {
+                let swatch = swatch(cap, GHOST_SIZE, false).opacity(0.92);
+                match self.centered {
+                    Some(offset) => {
+                        let (dx, dy) = ghost_shift(offset);
+                        div().relative().left(px(dx)).top(px(dy)).child(swatch).into_any_element()
+                    }
+                    None => swatch.into_any_element(),
+                }
+            }
             None => div().into_any_element(),
         }
     }
@@ -712,7 +742,10 @@ impl Editor {
                             }
                         }),
                     )
-                    .on_drag(drag_payload, |d, _, _, cx| cx.new(|_| Ghost(d.binding.map(|_| d.cap.clone()))))
+                    .on_drag(drag_payload, |d, offset, _, cx| {
+                        let cap = d.binding.map(|_| d.cap.clone());
+                        cx.new(|_| Ghost { cap, centered: Some(offset) })
+                    })
                     .on_drag_move::<DragKey>(cx.listener(|this, event: &DragMoveEvent<DragKey>, _, cx| {
                         this.swap_from = None;
                         this.drag_over_board(event.event.position, cx)
@@ -1176,7 +1209,7 @@ impl Editor {
                                         .cursor_grab()
                                         .child(wide_tile(&layouts[i]))
                                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                        .on_drag(DragKey { usage: entry.usage, cap }, |d, _, _, cx| cx.new(|_| Ghost(Some(d.cap.clone()))))
+                                        .on_drag(DragKey { usage: entry.usage, cap }, |d, _, _, cx| cx.new(|_| Ghost::new(Some(d.cap.clone()))))
                                 }))
                             })
                             .collect::<Vec<_>>()
@@ -1235,7 +1268,7 @@ impl Editor {
                         })),
                 )
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_drag(payload, |d, _, _, cx| cx.new(|_| Ghost(Some(d.cap.clone()))))
+                .on_drag(payload, |d, _, _, cx| cx.new(|_| Ghost::new(Some(d.cap.clone()))))
         });
         let space_panel = div()
             .id("space")
@@ -1372,7 +1405,7 @@ impl Editor {
                         )
                     })
             })
-            .child(note("↑↓ で移動 ・ ⏎ で選択 ・ ダブルクリックで下書きに追加"))
+            .child(note("↑↓ で移動 ・ ⏎ で選択 ・ クリックで下書きに反映"))
             .into_any_element()
     }
 
@@ -1400,7 +1433,7 @@ impl Editor {
                     .map(|d| if on { d.bg(col(ACCENT_BG)).border_color(col(ACCENT)).text_color(col(ACCENT)) } else { d.bg(white()).border_color(col(BORDER)) })
                     .child(div().text_size(px(17.)).child(glyph))
                     .child(div().text_size(px(9.)).opacity(0.8).whitespace_nowrap().child(name))
-                    .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(cx, |d| d.toggle_modifier(bit))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit_draft_with(true, cx, |d| d.toggle_modifier(bit))))
             }))
             .child(
                 div()
@@ -1699,7 +1732,9 @@ impl Editor {
         let layers = snapshot.layer_list();
         let current = self.current().unwrap_or(Assignment::NoKey);
         let description = current.describe(&layers);
-        let pending = self.pending();
+        let pending = self.effective().filter(|e| Some(e) != self.current().as_ref());
+        let incomplete = self.picker_target == crate::PickerTarget::Key && self.draft.as_ref().zip(self.catalog()).is_some_and(|(d, c)| d.assignment(c).is_none());
+        let staged = self.layer_id().is_some_and(|l| self.staged_binding(l, position).is_some());
         let key_count = snapshot.layout().keys.len();
         let rows = div().flex().flex_col().gap(px(1.)).children(
             [("種別".to_string(), description.kind.clone()), ("動作".to_string(), description.behavior.clone())]
@@ -1733,21 +1768,15 @@ impl Editor {
                     })
                     .child(div().flex_1().min_w_0().text_size(px(11.5)).child(pending.as_ref().map(|a| a.summary(&layers)).unwrap_or_else(|| "変更なし".into()))),
             )
+            .when(incomplete, |d| d.child(note("必要な項目を選ぶと、すぐ下書きに反映されます")))
             .when_some(self.notice.clone(), |d, n| d.child(div().text_size(px(11.)).text_color(col(RED)).child(n)))
-            .child(note(if self.demo { "デモ表示: 下書きは作れますが、キーボードへは適用できません。" } else { "下書きはこの画面だけの変更です。ツールバーの「適用」でキーボードへ送り、「保存」で残します。" }))
+            .child(note(if self.demo { "デモ表示: 下書きは作れますが、キーボードへは適用できません。" } else { "選ぶとすぐ下書きに入ります（⌘Z で戻せます）。ツールバーの「適用」でキーボードへ送り、「保存」で残します。" }))
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(Button::new("cancel").label("取り消し（esc）").disabled(pending.is_none()).on_click(cx.listener(|this, _, window, cx| this.cancel_draft(window, cx))))
-                    .child(
-                        Button::new("apply")
-                            .primary()
-                            .label("下書きに追加（⏎）")
-                            .disabled(pending.is_none())
-                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
-                    ),
+                    .child(Button::new("cancel").label("この下書きを取り消す").tooltip("このキーをキーボードの値に戻します（⌘Z で元に戻せます）").disabled(!staged).on_click(cx.listener(|this, _, _, cx| this.discard_key_draft(cx)))),
             );
         shell
             .child(
@@ -1885,5 +1914,21 @@ impl Render for Editor {
             self.perf.borrow_mut().record(started, cx.has_active_drag());
         }
         tree
+    }
+}
+
+#[cfg(test)]
+mod ghost_tests {
+    use super::{GHOST_SIZE, ghost_shift};
+    use gpui_kit::{point, px};
+
+    #[test]
+    fn the_preview_is_moved_so_its_centre_sits_under_the_pointer() {
+        // Grabbed at (300, 200) with the board's corner at (100, 80): GPUI's offset is (200, 120). The preview's corner
+        // would land at pointer − (200, 120); after the shift it is at pointer − (22, 22): centred.
+        let (dx, dy) = ghost_shift(point(px(200.), px(120.)));
+        assert_eq!((200.0 - dx, 120.0 - dy), (GHOST_SIZE / 2.0, GHOST_SIZE / 2.0));
+        // Grabbing the very corner of the origin element needs no correction beyond centring.
+        assert_eq!(ghost_shift(point(px(0.), px(0.))), (-22.0, -22.0));
     }
 }
