@@ -57,6 +57,9 @@ fn encode_param(param: BehaviorParam, raw: u32, layers: &[(u32, String)]) -> PPa
 }
 
 /// `keymap`: bindings per layer, in layer order (device values with or without drafts applied by the caller).
+/// `key_count`: physical keys of the connected layout (42 on the Toucan). Protocol 5 layers may carry more
+/// bindings than physical keys (the gesture action slots after them); presets keep covering the physical
+/// keys only, because the v1 format stores each layer as a positional array with no explicit positions.
 pub fn capture(
     name: &str,
     saved_at: &str,
@@ -64,6 +67,7 @@ pub fn capture(
     catalog: &Catalog,
     layers: &[(u32, String)],
     keymap: &[Vec<BehaviorBinding>],
+    key_count: usize,
 ) -> Preset {
     let key = |b: &BehaviorBinding| match catalog.get(b.behavior_id) {
         Some(info) => {
@@ -86,13 +90,13 @@ pub fn capture(
         name: name.to_string(),
         saved_at: saved_at.to_string(),
         layout_name: layout_name.to_string(),
-        key_count: keymap.first().map_or(0, Vec::len),
+        key_count,
         layers: layers
             .iter()
             .zip(keymap)
             .map(|((_, lname), keys)| PLayer {
                 name: lname.clone(),
-                keys: keys.iter().map(key).collect(),
+                keys: keys.iter().take(key_count).map(key).collect(),
             })
             .collect(),
     }
@@ -505,6 +509,7 @@ mod tests {
             &snap.catalog,
             &snap.layer_list(),
             keymap,
+            snap.physical_key_count(),
         )
     }
 
@@ -615,7 +620,11 @@ mod tests {
             6
         );
         // Keys whose layer parameter points at a missing layer (`&mo SET`) are skipped too.
-        let unresolved = plan.warnings.iter().filter(|w| matches!(w, Warning::Unresolved { .. })).count();
+        let unresolved = plan
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, Warning::Unresolved { .. }))
+            .count();
         assert!(unresolved > 0);
         assert_eq!(plan.targets.len() + unresolved, 4 * 42);
     }
@@ -693,13 +702,36 @@ mod tests {
         assert_eq!(merge.len(), 2);
         assert_eq!(merge.get(1, 3), Some(z));
         // Merge leaves a draft alone when the preset agrees with the keyboard on that key; Replace drops it.
-        let draft = DraftEdit { layer_id: 0, position: 2, binding: z };
+        let draft = DraftEdit {
+            layer_id: 0,
+            position: 2,
+            binding: z,
+        };
         let mut keep = Drafts { items: vec![draft] };
         apply_plan(&mut keep, &plan, device, LoadMode::Merge);
         assert_eq!(keep.get(0, 2), Some(z));
         let mut gone = Drafts { items: vec![draft] };
         apply_plan(&mut gone, &plan, device, LoadMode::Replace);
         assert_eq!(gone.get(0, 2), None);
+    }
+
+    #[test]
+    fn presets_cover_only_the_42_physical_keys_of_a_75_binding_keymap() {
+        let (snap, keymap) = setup();
+        assert_eq!(keymap[0].len(), 75);
+        let preset = capture_demo(&snap, &keymap);
+        assert_eq!(preset.key_count, 42);
+        assert!(preset.layers.iter().all(|l| l.keys.len() == 42));
+        let plan = plan_load(
+            &preset,
+            &snap.catalog,
+            &snap.layer_list(),
+            snap.physical_key_count(),
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(plan.targets.len(), 420);
+        assert!(plan.targets.iter().all(|t| t.position < 42));
+        assert_eq!(plan.targets.iter().map(|t| t.position).max(), Some(41));
     }
 
     #[test]

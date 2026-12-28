@@ -3,19 +3,30 @@
 
 use crate::model::{Catalog, LayerList, Snapshot};
 use zmk_studio_api::proto::zmk::behaviors::{
-    BehaviorBindingParametersSet, BehaviorParameterHidUsage, BehaviorParameterLayerId,
-    BehaviorParameterValueDescription as Desc, BehaviorParameterValueDescriptionRange as Range,
-    GetBehaviorDetailsResponse, behavior_parameter_value_description::ValueType,
+    behavior_parameter_value_description::ValueType, BehaviorBindingParametersSet,
+    BehaviorParameterHidUsage, BehaviorParameterLayerId, BehaviorParameterValueDescription as Desc,
+    BehaviorParameterValueDescriptionRange as Range, GetBehaviorDetailsResponse,
 };
-use zmk_studio_api::proto::zmk::keymap::{BehaviorBinding, KeyPhysicalAttrs, Keymap, Layer, PhysicalLayout, PhysicalLayouts};
-use zmk_studio_api::{BehaviorRole, HidUsage, encode_pointing_coords};
+use zmk_studio_api::proto::zmk::keymap::{
+    BehaviorBinding, KeyPhysicalAttrs, Keymap, Layer, PhysicalLayout, PhysicalLayouts,
+};
+use zmk_studio_api::{encode_pointing_coords, BehaviorRole, HidUsage};
 
 fn desc(name: &str, value_type: ValueType) -> Desc {
-    Desc { name: name.into(), value_type: Some(value_type) }
+    Desc {
+        name: name.into(),
+        value_type: Some(value_type),
+    }
 }
 
 fn hid() -> Desc {
-    desc("Key", ValueType::HidUsage(BehaviorParameterHidUsage { keyboard_max: 0xFFFF, consumer_max: 0xFFFF }))
+    desc(
+        "Key",
+        ValueType::HidUsage(BehaviorParameterHidUsage {
+            keyboard_max: 0xFFFF,
+            consumer_max: 0xFFFF,
+        }),
+    )
 }
 
 fn layer() -> Desc {
@@ -30,8 +41,16 @@ fn set(param1: Vec<Desc>, param2: Vec<Desc>) -> BehaviorBindingParametersSet {
     BehaviorBindingParametersSet { param1, param2 }
 }
 
-fn behavior(id: u32, name: &str, metadata: Vec<BehaviorBindingParametersSet>) -> GetBehaviorDetailsResponse {
-    GetBehaviorDetailsResponse { id, display_name: name.into(), metadata }
+fn behavior(
+    id: u32,
+    name: &str,
+    metadata: Vec<BehaviorBindingParametersSet>,
+) -> GetBehaviorDetailsResponse {
+    GetBehaviorDetailsResponse {
+        id,
+        display_name: name.into(),
+        metadata,
+    }
 }
 
 /// A catalog like the Toucan firmware reports (no backlight / underglow / external power).
@@ -61,14 +80,60 @@ pub fn catalog() -> Catalog {
                 set(vec![constant("Disconnect", 5)], bt_profile()),
             ],
         ),
-        behavior(13, "Output Selection", vec![set(vec![constant("Toggle", 0), constant("USB", 1), constant("BLE", 2)], vec![])]),
+        behavior(
+            13,
+            "Output Selection",
+            vec![set(
+                vec![
+                    constant("Toggle", 0),
+                    constant("USB", 1),
+                    constant("BLE", 2),
+                ],
+                vec![],
+            )],
+        ),
         behavior(
             14,
             "Mouse Key Press",
-            vec![set(vec![constant("Left", 1), constant("Right", 2), constant("Middle", 4), constant("Button 4", 8), constant("Button 5", 16)], vec![])],
+            vec![set(
+                vec![
+                    constant("Left", 1),
+                    constant("Right", 2),
+                    constant("Middle", 4),
+                    constant("Button 4", 8),
+                    constant("Button 5", 16),
+                ],
+                vec![],
+            )],
         ),
-        behavior(15, "mouse_move", vec![set(vec![desc("Move", ValueType::Range(Range { min: i32::MIN, max: i32::MAX }))], vec![])]),
-        behavior(16, "mouse_scroll", vec![set(vec![desc("Scroll", ValueType::Range(Range { min: i32::MIN, max: i32::MAX }))], vec![])]),
+        behavior(
+            15,
+            "mouse_move",
+            vec![set(
+                vec![desc(
+                    "Move",
+                    ValueType::Range(Range {
+                        min: i32::MIN,
+                        max: i32::MAX,
+                    }),
+                )],
+                vec![],
+            )],
+        ),
+        behavior(
+            16,
+            "mouse_scroll",
+            vec![set(
+                vec![desc(
+                    "Scroll",
+                    ValueType::Range(Range {
+                        min: i32::MIN,
+                        max: i32::MAX,
+                    }),
+                )],
+                vec![],
+            )],
+        ),
         behavior(17, "Caps Word", vec![]),
         behavior(18, "Key Repeat", vec![]),
         behavior(19, "Grave/Escape", vec![]),
@@ -79,9 +144,23 @@ pub fn catalog() -> Catalog {
         behavior(24, "homerow_mods", vec![set(vec![hid()], vec![hid()])]),
         behavior(25, "tap_dance_ctrl", vec![]),
         // The firmware's runtime macro: &rtm <slot 0..7>.
-        behavior(26, "rtm", vec![set(vec![desc("Slot", ValueType::Range(Range { min: 0, max: 7 }))], vec![])]),
+        behavior(
+            26,
+            "rtm",
+            vec![set(
+                vec![desc("Slot", ValueType::Range(Range { min: 0, max: 7 }))],
+                vec![],
+            )],
+        ),
         // The firmware's touch gesture switch: &tgs <0 toggle | 1 on | 2 off>.
-        behavior(27, "tgs", vec![set(vec![desc("Mode", ValueType::Range(Range { min: 0, max: 2 }))], vec![])]),
+        behavior(
+            27,
+            "tgs",
+            vec![set(
+                vec![desc("Mode", ValueType::Range(Range { min: 0, max: 2 }))],
+                vec![],
+            )],
+        ),
     ];
     let mut catalog = Catalog::from_details(details);
     catalog.rtm = Some(26);
@@ -90,7 +169,11 @@ pub fn catalog() -> Catalog {
 }
 
 pub fn layers() -> LayerList {
-    DEMO_ROWS.iter().enumerate().map(|(i, (name, _))| (i as u32, name.to_string())).collect()
+    DEMO_ROWS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (i as u32, name.to_string()))
+        .collect()
 }
 
 pub fn usage_of(expr: &str) -> u32 {
@@ -98,11 +181,28 @@ pub fn usage_of(expr: &str) -> u32 {
 }
 
 fn parse_key(expr: &str) -> Option<HidUsage> {
-    const WRAPPERS: [(&str, u8); 8] = [("LC", 0x01), ("LS", 0x02), ("LA", 0x04), ("LG", 0x08), ("RC", 0x10), ("RS", 0x20), ("RA", 0x40), ("RG", 0x80)];
+    const WRAPPERS: [(&str, u8); 8] = [
+        ("LC", 0x01),
+        ("LS", 0x02),
+        ("LA", 0x04),
+        ("LG", 0x08),
+        ("RC", 0x10),
+        ("RS", 0x20),
+        ("RA", 0x40),
+        ("RG", 0x80),
+    ];
     for (name, bit) in WRAPPERS {
-        if let Some(inner) = expr.strip_prefix(name).and_then(|r| r.strip_prefix('(')).and_then(|r| r.strip_suffix(')')) {
+        if let Some(inner) = expr
+            .strip_prefix(name)
+            .and_then(|r| r.strip_prefix('('))
+            .and_then(|r| r.strip_suffix(')'))
+        {
             let inner = parse_key(inner)?;
-            return Some(HidUsage::from_parts(inner.page(), inner.id(), inner.modifiers() | bit));
+            return Some(HidUsage::from_parts(
+                inner.page(),
+                inner.id(),
+                inner.modifiers() | bit,
+            ));
         }
     }
     let alias = match expr {
@@ -119,18 +219,46 @@ fn parse_key(expr: &str) -> Option<HidUsage> {
 /// Parses one layer written like `config/toucan.keymap` into bindings. Unknown tokens become `&none`.
 pub fn parse_layer(catalog: &Catalog, layers: &LayerList, row: &str) -> Vec<BehaviorBinding> {
     let id = |role: BehaviorRole| catalog.by_role(role).map(|b| b.id).unwrap_or(0);
-    let custom = |name: &str| catalog.customs().find(|b| b.name == name).map(|b| b.id).unwrap_or(0);
-    let layer_id = |name: &str| layers.iter().find(|(_, n)| n == name || (name == "APL_FAST" && n == "APLF") || (name == "CTRL_FAST" && n == "CTLF")).map(|(i, _)| *i).unwrap_or(0);
+    let custom = |name: &str| {
+        catalog
+            .customs()
+            .find(|b| b.name == name)
+            .map(|b| b.id)
+            .unwrap_or(0)
+    };
+    let layer_id = |name: &str| {
+        layers
+            .iter()
+            .find(|(_, n)| {
+                n == name
+                    || (name == "APL_FAST" && n == "APLF")
+                    || (name == "CTRL_FAST" && n == "CTLF")
+            })
+            .map(|(i, _)| *i)
+            .unwrap_or(0)
+    };
     let usage = |expr: &str| parse_key(expr).map(|u| u.to_hid_usage()).unwrap_or(0);
-    let make = |behavior_id: i32, param1: u32, param2: u32| BehaviorBinding { behavior_id, param1, param2 };
+    let make = |behavior_id: i32, param1: u32, param2: u32| BehaviorBinding {
+        behavior_id,
+        param1,
+        param2,
+    };
     row.split('&')
         .filter(|t| !t.trim().is_empty())
         .map(|token| {
             let parts: Vec<&str> = token.split_whitespace().collect();
             let arg = |i: usize| parts.get(i).copied().unwrap_or("");
             let pointing = |expr: &str| {
-                let n: i16 = expr.rsplit_once('(').and_then(|(_, v)| v.strip_suffix(')')).and_then(|v| v.parse().ok()).unwrap_or(0);
-                if expr.starts_with("MOVE_X") { encode_pointing_coords(n, 0) } else { encode_pointing_coords(0, n) }
+                let n: i16 = expr
+                    .rsplit_once('(')
+                    .and_then(|(_, v)| v.strip_suffix(')'))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if expr.starts_with("MOVE_X") {
+                    encode_pointing_coords(n, 0)
+                } else {
+                    encode_pointing_coords(0, n)
+                }
             };
             match parts[0] {
                 "kp" => make(id(BehaviorRole::KeyPress), usage(arg(1)), 0),
@@ -154,7 +282,15 @@ pub fn parse_layer(catalog: &Catalog, layers: &LayerList, row: &str) -> Vec<Beha
                     make(id(BehaviorRole::Bluetooth), p1, p2)
                 }
                 "bootloader" => make(id(BehaviorRole::Bootloader), 0, 0),
-                "mkp" => make(id(BehaviorRole::MouseKeyPress), match arg(1) { "LCLK" => 1, "RCLK" => 2, _ => 4 }, 0),
+                "mkp" => make(
+                    id(BehaviorRole::MouseKeyPress),
+                    match arg(1) {
+                        "LCLK" => 1,
+                        "RCLK" => 2,
+                        _ => 4,
+                    },
+                    0,
+                ),
                 "mmv" => make(id(BehaviorRole::MouseMove), pointing(arg(1)), 0),
                 "msc" => make(id(BehaviorRole::MouseScroll), pointing(arg(1)), 0),
                 _ => make(id(BehaviorRole::None), 0, 0),
@@ -166,31 +302,94 @@ pub fn parse_layer(catalog: &Catalog, layers: &LayerList, row: &str) -> Vec<Beha
 /// The real Toucan `default_layout` (boards/shields/toucan/toucan.dtsi), 1/100 key units.
 pub fn physical_layout() -> PhysicalLayout {
     const KEYS: [(i32, i32, i32, i32, i32); 42] = [
-        (0, 37, 0, 0, 0), (100, 37, 0, 0, 0), (200, 12, 0, 0, 0), (300, 0, 0, 0, 0), (400, 12, 0, 0, 0), (500, 24, 0, 0, 0),
-        (800, 24, 0, 0, 0), (900, 12, 0, 0, 0), (1000, 0, 0, 0, 0), (1100, 12, 0, 0, 0), (1200, 37, 0, 0, 0), (1300, 37, 0, 0, 0),
-        (0, 137, 0, 0, 0), (100, 137, 0, 0, 0), (200, 112, 0, 0, 0), (300, 100, 0, 0, 0), (400, 112, 0, 0, 0), (500, 124, 0, 0, 0),
-        (800, 124, 0, 0, 0), (900, 112, 0, 0, 0), (1000, 100, 0, 0, 0), (1100, 112, 0, 0, 0), (1200, 137, 0, 0, 0), (1300, 137, 0, 0, 0),
-        (0, 237, 0, 0, 0), (100, 237, 0, 0, 0), (200, 212, 0, 0, 0), (300, 200, 0, 0, 0), (400, 212, 0, 0, 0), (500, 224, 0, 0, 0),
-        (800, 224, 0, 0, 0), (900, 212, 0, 0, 0), (1000, 200, 0, 0, 0), (1100, 212, 0, 0, 0), (1200, 237, 0, 0, 0), (1300, 237, 0, 0, 0),
-        (350, 312, 0, 0, 0), (450, 312, 1200, 450, 412), (548, 328, 2400, 548, 433), (752, 328, -2400, 852, 433), (850, 312, -1200, 950, 412), (950, 312, 0, 0, 0),
+        (0, 37, 0, 0, 0),
+        (100, 37, 0, 0, 0),
+        (200, 12, 0, 0, 0),
+        (300, 0, 0, 0, 0),
+        (400, 12, 0, 0, 0),
+        (500, 24, 0, 0, 0),
+        (800, 24, 0, 0, 0),
+        (900, 12, 0, 0, 0),
+        (1000, 0, 0, 0, 0),
+        (1100, 12, 0, 0, 0),
+        (1200, 37, 0, 0, 0),
+        (1300, 37, 0, 0, 0),
+        (0, 137, 0, 0, 0),
+        (100, 137, 0, 0, 0),
+        (200, 112, 0, 0, 0),
+        (300, 100, 0, 0, 0),
+        (400, 112, 0, 0, 0),
+        (500, 124, 0, 0, 0),
+        (800, 124, 0, 0, 0),
+        (900, 112, 0, 0, 0),
+        (1000, 100, 0, 0, 0),
+        (1100, 112, 0, 0, 0),
+        (1200, 137, 0, 0, 0),
+        (1300, 137, 0, 0, 0),
+        (0, 237, 0, 0, 0),
+        (100, 237, 0, 0, 0),
+        (200, 212, 0, 0, 0),
+        (300, 200, 0, 0, 0),
+        (400, 212, 0, 0, 0),
+        (500, 224, 0, 0, 0),
+        (800, 224, 0, 0, 0),
+        (900, 212, 0, 0, 0),
+        (1000, 200, 0, 0, 0),
+        (1100, 212, 0, 0, 0),
+        (1200, 237, 0, 0, 0),
+        (1300, 237, 0, 0, 0),
+        (350, 312, 0, 0, 0),
+        (450, 312, 1200, 450, 412),
+        (548, 328, 2400, 548, 433),
+        (752, 328, -2400, 852, 433),
+        (850, 312, -1200, 950, 412),
+        (950, 312, 0, 0, 0),
     ];
     PhysicalLayout {
         name: "Default Layout".into(),
-        keys: KEYS.iter().map(|&(x, y, r, rx, ry)| KeyPhysicalAttrs { width: 100, height: 100, x, y, r, rx, ry }).collect(),
+        keys: KEYS
+            .iter()
+            .map(|&(x, y, r, rx, ry)| KeyPhysicalAttrs {
+                width: 100,
+                height: 100,
+                x,
+                y,
+                r,
+                rx,
+                ry,
+            })
+            .collect(),
     }
 }
 
 pub fn snapshot(dirty: bool) -> Snapshot {
     let catalog = catalog();
     let names = layers();
+    // Protocol 5 firmware: after the 42 physical keys, each layer carries the 33 gesture action slots.
+    let gesture = parse_layer(&catalog, &names, GESTURE_ROW);
+    let transparent = parse_layer(&catalog, &names, &"&trans ".repeat(gesture.len()));
     let layers = DEMO_ROWS
         .iter()
         .enumerate()
-        .map(|(i, (name, row))| Layer { id: i as u32, name: name.to_string(), bindings: parse_layer(&catalog, &names, row) })
+        .map(|(i, (name, row))| Layer {
+            id: i as u32,
+            name: name.to_string(),
+            bindings: parse_layer(&catalog, &names, row)
+                .into_iter()
+                .chain(if i == 0 { &gesture } else { &transparent }.iter().copied())
+                .collect(),
+        })
         .collect();
     Snapshot {
-        keymap: Keymap { layers, available_layers: 0, max_layer_name_length: 8 },
-        layouts: PhysicalLayouts { active_layout_index: 0, layouts: vec![physical_layout()] },
+        keymap: Keymap {
+            layers,
+            available_layers: 0,
+            max_layer_name_length: 8,
+        },
+        layouts: PhysicalLayouts {
+            active_layout_index: 0,
+            layouts: vec![physical_layout()],
+        },
         dirty,
         catalog,
         loaded_at: crate::now_hhmm(),
@@ -200,7 +399,41 @@ pub fn snapshot(dirty: bool) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Assignment, decode};
+
+    #[test]
+    fn base_gestures_are_the_keymap_defaults() {
+        let keymap = include_str!("../../../config/toucan.keymap");
+        let define = |name: &str| {
+            keymap
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("#define ")?
+                        .strip_prefix(name)?
+                        .strip_prefix(char::is_whitespace)
+                })
+                .unwrap_or_else(|| panic!("{name}"))
+                .trim()
+        };
+        let row = define("GESTURE_BASE")
+            .split_whitespace()
+            .map(define)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (catalog, names) = (catalog(), layers());
+        assert_eq!(
+            parse_layer(&catalog, &names, GESTURE_ROW),
+            parse_layer(&catalog, &names, &row)
+        );
+        for binding in parse_layer(&catalog, &names, &row) {
+            let assignment = crate::model::decode(&catalog, &binding);
+            let unset = assignment == crate::model::Assignment::NoKey;
+            assert!(
+                unset || crate::actions::action_of(&assignment).is_some(),
+                "{assignment:?} has no action name"
+            );
+        }
+    }
+    use crate::model::{decode, Assignment};
 
     #[test]
     fn every_real_key_in_the_demo_keymap_resolves() {
@@ -213,12 +446,13 @@ mod tests {
             .filter(|(_, b)| {
                 let a = decode(&snapshot.catalog, b);
                 // Only deliberate &none keys may have no usage; any other zero param means a name failed to parse.
-                matches!(a, Assignment::Key(u) if u.id() == 0) || matches!(a, Assignment::Unknown { .. })
+                matches!(a, Assignment::Key(u) if u.id() == 0)
+                    || matches!(a, Assignment::Unknown { .. })
             })
             .collect();
         assert!(unresolved.is_empty(), "{unresolved:?}");
         for layer in &snapshot.keymap.layers {
-            assert_eq!(layer.bindings.len(), 42, "{}", layer.name);
+            assert_eq!(layer.bindings.len(), 42 + 33, "{}", layer.name);
         }
     }
 
@@ -243,6 +477,10 @@ mod tests {
         assert_eq!(a.cap(&snapshot.layer_list()).main, "⌃⌥R");
     }
 }
+
+/// BASE's bindings of the 33 gesture action slots (keymap positions 42..74), in `enum tcn_gesture_slot`
+/// order: the defaults of `config/toucan.keymap`. Every other layer is transparent there.
+pub const GESTURE_ROW: &str = "&mkp LCLK &mkp RCLK &mkp MCLK &kp LG(EQUAL) &mkp RCLK &kp LC(RIGHT) &kp LC(UP) &kp LC(DOWN) &kp LC(LEFT) &kp LG(MINUS) &kp LG(EQUAL) &kp C_VOL_UP &kp C_VOL_DN &kp LG(LBKT) &kp LG(RBKT) &kp LG(C) &kp LG(V) &none &none &none &none &kp LC(LS(TAB)) &kp LC(TAB) &kp LG(LBKT) &kp LG(RBKT) &kp C_BRI_UP &kp C_BRI_DN &kp C_VOL_UP &kp C_VOL_DN &kp LC(LS(TAB)) &kp LC(TAB) &kp LG(RBKT) &kp LG(LBKT)";
 
 pub const DEMO_ROWS: [(&str, &str); 10] = [
     ("BASE", "&trans  &kp Q  &kp L  &kp U  &kp COMMA  &kp PERIOD  &kp F  &kp W  &kp R  &kp Y  &kp P  &trans  &mo SET  &kp E  &hm LCTRL I  &hm LEFT_ALT A  &hm LEFT_SHIFT O  &hm LEFT_GUI MINUS  &hm LEFT_GUI K  &hm RSHIFT T  &hm RIGHT_ALT N  &hm RCTRL S  &kp H  &mo SET  &trans  &kp Z  &kp X  &kp C  &kp V  &kp SEMICOLON  &kp G  &kp D  &kp M  &kp J  &kp B  &trans  &td_ctrl  &lt NAV BACKSPACE  &hm LEFT_COMMAND SPACE  &hm RIGHT_COMMAND ENTER  &lt NUM TAB  &td_ctrl"),

@@ -1,3 +1,5 @@
+mod actions;
+mod changes;
 mod demo;
 mod devices;
 mod ext_model;
@@ -11,7 +13,7 @@ mod view;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
 actions!(toucan_studio, [Quit]);
@@ -23,10 +25,10 @@ fn confirm_discard(window: &mut Window, cx: &mut App, then: impl Fn(&mut Window,
         let then = then.clone();
         dialog
             .title("保存せずに閉じますか？")
-            .description("未適用の下書きは失われます。適用済みの未保存の変更（キー割り当て・同時押し・マクロ・タッチパッド・タップ・外周スクロール）は、キーボードの電源を切るまで有効で、再起動で元に戻ります。")
+            .description("送っていない下書きは失われます。お試し中の変更（キー割り当て・同時押し・マクロ・カーソル・ジェスチャー）は、キーボードの電源を切るまで有効で、再起動で元に戻ります。")
             .show_cancel(true)
             .ok_text("閉じる")
-            .cancel_text("キャンセル")
+            .cancel_text("やめる")
             .on_ok(move |_, window, cx| {
                 then(window, cx);
                 true
@@ -35,7 +37,10 @@ fn confirm_discard(window: &mut Window, cx: &mut App, then: impl Fn(&mut Window,
 }
 
 fn has_unsaved(editor: &WeakEntity<Editor>, cx: &App) -> bool {
-    editor.read_with(cx, |e, _| e.snapshot.as_ref().is_some_and(|s| s.dirty) || !e.drafts.is_empty() || e.ext_unsaved() != 0).unwrap_or(false)
+    editor.read_with(cx, |e, _| {
+        e.snapshot.as_ref().is_some_and(|s| s.dirty) || !e.drafts.is_empty() || e.ext_unsaved() != 0 || e.ext_draft_count() != 0
+    })
+    .unwrap_or(false)
 }
 
 /// ⌘Q (Ctrl+Q elsewhere) and the app menu's 終了: asks first when something would be lost, then quits the app.
@@ -51,7 +56,7 @@ fn request_quit(handle: &AnyWindowHandle, editor: &WeakEntity<Editor>, cx: &mut 
     });
 }
 use ext_model::{ComboEdit, Ext, ExtDone, ExtOp, PField};
-use model::{decode, DraftEdit, Drafts, Space, SpaceAdd, plan_board_drop, send_all, Assignment, BehaviorInfo, Catalog, Draft, Kind, ParamKind, Slot, Snapshot, param_kind};
+use model::{decode, DraftEdit, Drafts, Space, SpaceAdd, plan_board_drop, send_all, Assignment, BehaviorInfo, Catalog, Draft, Kind, ParamKind, Snapshot, param_kind};
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 use toucan_studio_probe::connect;
 use zmk_studio_api::proto::zmk::core::LockState;
@@ -122,10 +127,11 @@ pub fn write_block(demo: bool, conn: &Conn, busy: Option<Busy>) -> Option<WriteB
 
 pub enum Op {
     Read,
-    /// Send every staged draft, in order.
-    Apply(Vec<DraftEdit>),
-    /// Send any staged drafts first, then `save_changes` (when `keymap`), then save the extension features in `ext_mask`.
-    Save { edits: Vec<DraftEdit>, keymap: bool, ext_mask: u32 },
+    /// "キーボードで試す": send the drafts in screen order, stopping at the first failure.
+    Apply { edits: Vec<DraftEdit>, ext_edits: Vec<ExtOp> },
+    /// Send any staged drafts first, then unsent extension drafts (`ext_edits`), then `save_changes` (when `keymap`),
+    /// then save the extension features in `ext_mask`.
+    Save { edits: Vec<DraftEdit>, keymap: bool, ext_mask: u32, ext_edits: Vec<ExtOp> },
     /// Revert the applied-but-unsaved keymap changes (when `keymap`) and the extension features in `ext_mask`.
     Discard { keymap: bool, ext_mask: u32 },
     /// A combo / macro / touchpad command.
@@ -141,10 +147,11 @@ enum Failure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
     Keys,
+    Presets,
     Combo,
     Macro,
-    Touchpad,
-    Presets,
+    Gesture,
+    Cursor,
 }
 
 fn classify(error: ClientError) -> Failure {
@@ -162,9 +169,9 @@ fn read_snapshot(client: &mut Client, known: Option<Catalog>) -> Result<Snapshot
         .layouts
         .get(layouts.active_layout_index as usize)
         .ok_or_else(|| Failure::Comm("有効な物理レイアウトがありません".into()))?;
-    if keymap.layers.is_empty() || keymap.layers.iter().any(|layer| layer.bindings.len() != layout.keys.len()) {
-        return Err(Failure::Comm("レイヤーの割り当て数と物理キー数が一致しません".into()));
-    }
+    // Protocol 5 layers carry the gesture action slots after the physical keys; layers may have more
+    // bindings than the layout has keys, but never fewer, and every layer has the same count.
+    model::validate_keymap(&keymap, layout.keys.len()).map_err(Failure::Comm)?;
     // Whole behavior catalog, not only the ones the array uses, so &mo etc. stay assignable.
     // Writes keep the catalog read at load time; it cannot change without a firmware change.
     let catalog = match known {
@@ -184,6 +191,7 @@ fn read_snapshot(client: &mut Client, known: Option<Catalog>) -> Result<Snapshot
 enum Done {
     Full(Snapshot, Ext),
     /// Drafts that reached the keyboard, and the failure that stopped the rest (if any).
+    Tried { sent: Vec<DraftEdit>, done: Vec<ExtDone>, failed: Option<Failure> },
     Applied { sent: Vec<DraftEdit>, failed: Option<Failure> },
     /// `dirty` is `None` when the keymap was not part of the save. `ext` is the re-read extension data when it was saved.
     Saved { sent: Vec<DraftEdit>, dirty: Option<bool>, ext: Option<Ext>, ext_error: Option<String> },
@@ -219,7 +227,7 @@ fn spawn_worker() -> std::sync::mpsc::Sender<Job> {
         let mut seq: u16 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) & 0xFFFF) as u16;
         for Job { op, id, reply } in rx {
             let result = run_job(&id, &mut link, op, &mut seq);
-            if matches!(result, Err(_) | Ok(Done::Applied { failed: Some(_), .. })) {
+            if matches!(result, Err(_) | Ok(Done::Applied { failed: Some(_), .. } | Done::Tried { failed: Some(_), .. })) {
                 link = None;
             }
             _ = reply.send(result);
@@ -286,11 +294,30 @@ fn run_job(id: &str, link: &mut Option<Link>, op: Op, seq: &mut u16) -> Result<D
     };
     match op {
         Op::Read => unreachable!(),
-        Op::Apply(edits) => {
-            let (sent, failed) = send(&edits, &mut link.client);
-            Ok(Done::Applied { sent, failed })
+        Op::Apply { edits, ext_edits } => {
+            let (sent, mut failed) = send(&edits, &mut link.client);
+            let mut done = Vec::new();
+            if failed.is_none() {
+                for op in ext_edits {
+                    match run_ext_op(link, op, seq) {
+                        Ok(Done::Ext(result)) => {
+                            let rejected = matches!(result, ExtDone::Rejected(_));
+                            done.push(result);
+                            if rejected {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(failure) => {
+                            failed = Some(failure);
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Done::Tried { sent, done, failed })
         }
-        Op::Save { edits, keymap, ext_mask } => {
+        Op::Save { edits, keymap, ext_mask, ext_edits } => {
             let (sent, failed) = send(&edits, &mut link.client);
             if failed.is_some() {
                 return Ok(Done::Applied { sent, failed });
@@ -301,6 +328,13 @@ fn run_job(id: &str, link: &mut Option<Link>, op: Op, seq: &mut u16) -> Result<D
             } else {
                 None
             };
+            // Unsent extension drafts (combo / macro / cursor / gesture) go to the keyboard before
+            // the features are persisted, so "保存" includes what the confirmation listed.
+            for op in ext_edits {
+                if let Done::Ext(ExtDone::Rejected(text)) = run_ext_op(link, op, seq)? {
+                    return Ok(Done::Saved { sent, dirty, ext: None, ext_error: Some(text) });
+                }
+            }
             let (ext, ext_error) = match ext_op_result(link, (ext_mask != 0).then_some(ExtOp::SaveFeature(ext_mask)), seq)? {
                 Some(ExtDone::Reloaded(data)) => (Some(Ext::Ready(data)), None),
                 Some(ExtDone::Rejected(text)) => (None, Some(text)),
@@ -363,9 +397,11 @@ pub struct Editor {
     /// Staged local edits; nothing here has been sent to the keyboard.
     pub drafts: Drafts,
     /// Earlier draft states, newest last, for ⌘Z.
-    pub drafts_undo: Vec<Vec<DraftEdit>>,
+    pub drafts_undo: Vec<changes::Undo>,
     /// The key whose picker edits are being merged into one undo step (consecutive modifier toggles).
     pub auto_key: Option<(u32, usize)>,
+    /// The setting whose slider edits are being merged into one undo step.
+    pub undo_feel: Option<Feel>,
     /// While a board key is dragged: where it started (to show ⇄ on both keys).
     pub swap_from: Option<usize>,
     worker: Option<std::sync::mpsc::Sender<Job>>,
@@ -417,16 +453,33 @@ pub struct Editor {
     pub step_wait: Entity<InputState>,
     pub step_tap: Entity<InputState>,
     pub pointer_edit: Option<rpc::pb::PointerParams>,
-    pub pointer_controls: Vec<PointerControl>,
-    pointer_controls_for: Option<(rpc::pb::PointerInfo, Option<rpc::pb::PointerCurveInfo>)>,
-    pub pointer_sync: bool,
-    /// The gesture settings being edited (tap / rim scroll), with their number controls.
+    /// The gesture settings being edited.
     pub gesture_edit: Option<rpc::pb::TouchGestureParams>,
-    pub gesture_controls: Vec<GestureControl>,
-    gesture_controls_for: Option<rpc::pb::TouchGestureInfo>,
-    pub gesture_sync: bool,
+    /// Feel sliders and number inputs, rebuilt when the firmware's ranges change.
+    pub controls: Vec<Control>,
+    controls_for: Option<(Option<(rpc::pb::PointerInfo, Option<rpc::pb::PointerCurveInfo>)>, Option<rpc::pb::TouchGestureInfo>)>,
+    pub controls_sync: bool,
+    /// The selected row of the gesture screen and the selected direction on it.
+    pub gesture_item: ext_model::GItem,
+    pub gesture_dir: Option<ext_model::GDir>,
+    /// The action slot whose action is being chosen (right pane).
+    pub chooser: Option<u32>,
+    pub chooser_search: Entity<InputState>,
+    /// The corner row picked last (a click on a corner of the figure goes there).
+    pub last_corner: ext_model::GItem,
+    /// "数値で調整" is open (kept while the app runs).
+    pub numbers_open: bool,
+    /// The bounds of the pad figure, for its hit test.
+    pub pad_cell: Rc<Cell<Bounds<Pixels>>>,
+    /// The key whose legend and changes popovers are controlled.
+    pub changes_open: bool,
     /// The user pressed 動作を再確認 since the last full read (needed before "acceleration is not used" is asserted).
-    pub pointer_rechecked: bool,
+    pub pointer_checks: u32,
+    /// Unsent gesture edits, as a diff over the keyboard's current values. Kept through reads and
+    /// saves of other features, counted by the unsaved state and sent by "保存".
+    pub gesture_draft: ext_model::GestureDraft,
+    /// Unsent cursor (pointer) edits, as a diff over the keyboard's current values.
+    pub pointer_draft: ext_model::PointerDraft,
 }
 
 /// What the assignment picker (right pane) is choosing a value for.
@@ -436,9 +489,12 @@ pub enum PickerTarget {
     Key,
     ComboBinding,
     MacroStep(usize),
+    /// A gesture action slot, on the layer chosen on the gesture screen.
+    Gesture(u32),
 }
 
 /// The macro editor's working copy of one slot.
+#[derive(Clone)]
 pub struct MacroEdit {
     pub slot: u32,
     pub steps: Vec<rpc::pb::MacroStep>,
@@ -448,16 +504,33 @@ pub struct MacroEdit {
     pub loading: bool,
 }
 
-pub struct GestureControl {
-    pub field: ext_model::GField,
-    pub slider: Entity<SliderState>,
-    pub input: Entity<InputState>,
+fn pointer_feel_value(p: &rpc::pb::PointerParams, feel: Feel) -> u32 {
+    let ratio = |mul: u32, div: u32| (mul as u64 * 1000 / div.max(1) as u64) as u32;
+    match feel {
+        Feel::Pointer(f) => ext_model::pget(p, f),
+        Feel::CursorSpeed => ratio(p.xy_mul, p.xy_div),
+        Feel::ScrollSpeed => ratio(p.scroll_mul, p.scroll_div),
+        Feel::Gesture(_) => 0,
+    }
 }
 
-pub struct PointerControl {
-    pub field: PField,
+/// Which value a feel slider changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feel {
+    Gesture(ext_model::GField),
+    Pointer(PField),
+    /// Cursor speed (`xy_mul` / `xy_div`).
+    CursorSpeed,
+    /// Scroll speed (`scroll_mul` / `scroll_div`).
+    ScrollSpeed,
+}
+
+/// A feel slider (0..=100) and, for plain fields, its number input.
+pub struct Control {
+    pub feel: Feel,
+    pub spec: ext_model::FeelSpec,
     pub slider: Entity<SliderState>,
-    pub input: Entity<InputState>,
+    pub input: Option<Entity<InputState>>,
 }
 
 impl Editor {
@@ -524,7 +597,7 @@ impl Editor {
         self.busy = Some(match &op {
             Op::Read => Busy::Reading,
             Op::Ext(ExtOp::GetMacro(_) | ExtOp::RefreshPointer | ExtOp::RefreshGesture) => Busy::Reading,
-            Op::Apply(_) | Op::Ext(_) => Busy::Writing,
+            Op::Apply { .. } | Op::Ext(_) => Busy::Writing,
             Op::Save { .. } => Busy::Saving,
             Op::Discard { .. } => Busy::Discarding,
         });
@@ -553,11 +626,24 @@ impl Editor {
                             this.unsaved.clear();
                         }
                         this.layer = this.layer.min(snapshot.keymap.layers.len() - 1);
-                        let keys = snapshot.layout().keys.len();
-                        this.selected = this.selected.filter(|&p| p < keys);
+                        // Selection may point at a keymap position past the physical keys (a gesture
+                        // action slot); keep anything the layers still have a binding for.
+                        let binding_count = snapshot.binding_count();
+                        this.selected = this.selected.filter(|&p| p < binding_count);
                         this.snapshot = Some(snapshot);
                         this.ext = ext;
                         this.reset_ext_edits();
+                    }
+                    Ok(Done::Tried { sent, done, failed }) => {
+                        this.absorb_sent(&sent);
+                        for result in done {
+                            this.absorb_ext(result);
+                        }
+                        if let Some(failure) = failed {
+                            let reason = this.set_failure(failure);
+                            settings::log(&format!("送信に失敗: {reason}"));
+                            this.notice = Some(format!("途中で送れなくなりました。残りは下書きのままです（{reason}）"));
+                        }
                     }
                     Ok(Done::Applied { sent, failed }) => {
                         this.absorb_sent(&sent);
@@ -565,7 +651,7 @@ impl Editor {
                             let reason = this.set_failure(failure);
                             settings::log(&format!("適用に失敗: {reason}"));
                             this.notice = Some(format!(
-                                "{}件を適用しました。残り{}件は下書きのままです（{reason}）",
+                                "{}件を送りました。残り{}件は下書きのままです（{reason}）",
                                 sent.len(),
                                 this.drafts.len()
                             ));
@@ -581,6 +667,8 @@ impl Editor {
                         }
                         if let Some(ext) = ext {
                             this.ext = ext;
+                            this.combo_edit = None;
+                            this.macro_edit = None;
                             this.reset_ext_edits();
                             this.ext_msg = Some(("保存しました".into(), false));
                         }
@@ -600,7 +688,7 @@ impl Editor {
                         if let Some(ext) = ext {
                             this.ext = ext;
                             this.reset_ext_edits();
-                            this.ext_msg = Some(("未保存の変更を破棄しました".into(), false));
+                            this.ext_msg = Some(("保存した状態に戻しました".into(), false));
                         }
                         if let Some(text) = ext_error {
                             this.ext_msg = Some((text, true));
@@ -696,7 +784,7 @@ impl Editor {
                     self.combo_edit = None;
                     self.combo_original = None;
                 }
-                self.ext_msg = Some((format!("同時押し（スロット {}）をキーボードに反映しました。保存するまでは再起動で元に戻ります", combo.slot), false));
+                self.ext_msg = Some((format!("同時押し {} を送りました。保存するまでは再起動で元に戻ります", combo.slot + 1), false));
             }
             ExtDone::MacroSteps { slot, steps } => {
                 if let Some(m) = self.macro_edit.as_mut().filter(|m| m.slot == slot) {
@@ -711,24 +799,32 @@ impl Editor {
                     m.original = steps;
                     m.selected = m.selected.filter(|i| *i < m.steps.len());
                 }
-                self.ext_msg = Some((format!("マクロ（スロット {slot}）をキーボードに反映しました。保存するまでは再起動で元に戻ります"), false));
+                self.ext_msg = Some((format!("マクロ {} を送りました。保存するまでは再起動で元に戻ります", slot + 1), false));
             }
-            ExtDone::PointerRefreshed(_) => {
-                self.pointer_rechecked = true;
-                self.ext_msg = Some(("動作を再確認しました".into(), false));
-            }
+            ExtDone::PointerRefreshed(_) => {}
             ExtDone::Pointer { pointer, .. } => {
-                self.pointer_edit = pointer.current.clone();
-                self.pointer_sync = true;
-                self.ext_msg = Some(("タッチパッドの設定をキーボードに反映しました。保存するまでは再起動で元に戻ります".into(), false));
+                if let Some(current) = pointer.current.as_ref() {
+                    self.pointer_draft.prune(current);
+                }
+                self.pointer_edit = pointer.current.clone().map(|c| self.pointer_draft.apply(&c));
+                self.controls_sync = true;
+                self.ext_msg = Some(("カーソルの設定を送りました。保存するまでは再起動で元に戻ります".into(), false));
             }
-            ExtDone::GestureRefreshed(_) => {
-                self.ext_msg = Some(("タップ・外周スクロールの状態を再確認しました".into(), false));
+            // The screen was re-read on opening: drafts stay on top of the fresh values.
+            ExtDone::GestureRefreshed(gesture) => {
+                if let Some(current) = gesture.current.as_ref() {
+                    self.gesture_draft.prune(current);
+                    self.gesture_edit = Some(self.gesture_draft.apply(current));
+                    self.controls_sync = true;
+                }
             }
             ExtDone::Gesture { gesture, .. } => {
-                self.gesture_edit = gesture.current.clone();
-                self.gesture_sync = true;
-                self.ext_msg = Some(("タップ・外周スクロールの設定をキーボードに反映しました。保存するまでは再起動で元に戻ります".into(), false));
+                if let Some(current) = gesture.current.as_ref() {
+                    self.gesture_draft.prune(current);
+                }
+                self.gesture_edit = gesture.current.clone().map(|c| self.gesture_draft.apply(&c));
+                self.controls_sync = true;
+                self.ext_msg = Some(("ジェスチャーの設定を送りました。保存するまでは再起動で元に戻ります".into(), false));
             }
             ExtDone::Reloaded(_) => {
                 self.reset_ext_edits();
@@ -739,16 +835,83 @@ impl Editor {
     }
 
     /// After a full read or a save / discard: editors start over from what the keyboard has.
+    /// Unsent drafts are diffs over the keyboard's values, so they survive a read or a save of
+    /// another feature: only entries that now equal the read values drop out.
     pub fn reset_ext_edits(&mut self) {
-        self.combo_edit = None;
-        self.combo_original = None;
-        self.macro_edit = None;
+        if !self.combo_draft() {
+            self.combo_edit = None;
+            self.combo_original = None;
+        }
+        if !self.macro_draft() {
+            self.macro_edit = None;
+        }
         self.picker_target = PickerTarget::Key;
-        self.pointer_edit = self.ext.data().and_then(|d| d.pointer.as_ref()).and_then(|p| p.current.clone());
-        self.pointer_sync = true;
-        self.pointer_rechecked = false;
-        self.gesture_edit = self.ext.data().and_then(|d| d.gesture.as_ref()).and_then(|g| g.current.clone());
-        self.gesture_sync = true;
+        let current_pointer = self.ext.data().and_then(|d| d.pointer.as_ref()).and_then(|p| p.current.clone());
+        self.pointer_edit = current_pointer.as_ref().map(|c| {
+            self.pointer_draft.prune(c);
+            self.pointer_draft.apply(c)
+        });
+        self.pointer_checks = 0;
+        let current_gesture = self.ext.data().and_then(|d| d.gesture.as_ref()).and_then(|g| g.current.clone());
+        self.gesture_edit = current_gesture.as_ref().map(|c| {
+            self.gesture_draft.prune(c);
+            self.gesture_draft.apply(c)
+        });
+        self.controls_sync = true;
+        self.undo_feel = None;
+    }
+
+    /// Recomputes the gesture draft from the edit copy and the keyboard's current values.
+    fn sync_gesture_draft(&mut self) {
+        if let (Some(edit), Some(current)) = (
+            self.gesture_edit.as_ref(),
+            self.ext.data().and_then(|d| d.gesture.as_ref()).and_then(|g| g.current.as_ref()),
+        ) {
+            self.gesture_draft = ext_model::GestureDraft::diff(edit, current);
+        }
+    }
+
+    /// Recomputes the cursor draft from the edit copy and the keyboard's current values.
+    fn sync_pointer_draft(&mut self) {
+        if let (Some(edit), Some(current)) = (
+            self.pointer_edit.as_ref(),
+            self.ext.data().and_then(|d| d.pointer.as_ref()).and_then(|p| p.current.as_ref()),
+        ) {
+            self.pointer_draft = ext_model::PointerDraft::diff(edit, current);
+        }
+    }
+
+    /// Unsent combo editor changes (the combo being edited differs from the listed one).
+    pub fn combo_draft(&self) -> bool {
+        self.combo_edit.as_ref().is_some_and(|e| e.to_combo().is_some() && ext_model::combo_changed(e, self.combo_original.as_ref()))
+    }
+
+    /// Unsent macro editor changes (the loaded steps differ from the edited steps).
+    pub fn macro_draft(&self) -> bool {
+        self.macro_edit.as_ref().is_some_and(|m| !m.loading && m.steps != m.original)
+    }
+
+    /// Unsent extension changes across every screen (toolbar 下書き count).
+    pub fn ext_draft_count(&self) -> usize {
+        self.gesture_draft.len()
+            + self.pointer_draft.len()
+            + usize::from(self.combo_draft())
+            + usize::from(self.macro_draft())
+    }
+
+    /// The combo draft as a request body, when there is one.
+    fn pending_combo(&self) -> Option<rpc::pb::Combo> {
+        self.combo_draft().then(|| self.combo_edit.as_ref()?.to_combo()).flatten()
+    }
+
+    /// The macro draft as (slot, steps, chunk size), when there is one.
+    fn pending_macro(&self) -> Option<(u32, Vec<rpc::pb::MacroStep>, u32)> {
+        if !self.macro_draft() {
+            return None;
+        }
+        let m = self.macro_edit.as_ref()?;
+        let chunk_steps = self.ext.data().and_then(|d| d.macro_info()).map_or(6, |i| i.chunk_steps);
+        Some((m.slot, m.steps.clone(), chunk_steps))
     }
 
     /// Records drafts that reached the keyboard: local snapshot updated key by key, no re-read.
@@ -950,7 +1113,7 @@ impl Editor {
                     .show_cancel(true)
                     .ok_text("上書き")
                     .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
-                    .cancel_text("キャンセル")
+                    .cancel_text("やめる")
                     .on_ok(move |_, _, cx| {
                         view.update(cx, |this, cx| this.preset_save_as(name2.clone(), cx));
                         true
@@ -966,7 +1129,7 @@ impl Editor {
         let keymap = snapshot.effective_keymap(&self.drafts, self.preset_include_drafts);
         let saved_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let layout = snapshot.layout();
-        let preset = presets::capture(&name, &saved_at, &layout.name, &snapshot.catalog, &snapshot.layer_list(), &keymap);
+        let preset = presets::capture(&name, &saved_at, &layout.name, &snapshot.catalog, &snapshot.layer_list(), &keymap, snapshot.physical_key_count());
         let with_drafts = self.preset_include_drafts && !self.drafts.is_empty();
         match presets::save(&self.preset_dir, &preset) {
             Ok(()) => {
@@ -1000,7 +1163,7 @@ impl Editor {
                 .show_cancel(true)
                 .ok_text("削除")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
-                .cancel_text("キャンセル")
+                .cancel_text("やめる")
                 .on_ok(move |_, _, cx| {
                     view.update(cx, |this, cx| match presets::delete(&this.preset_dir, &name2) {
                         Ok(()) => {
@@ -1117,8 +1280,8 @@ impl Editor {
     pub fn add_to_space(&mut self, binding: BehaviorBinding, cx: &mut Context<Self>) {
         self.notice = match self.space.add(binding) {
             SpaceAdd::Added => None,
-            SpaceAdd::Duplicate => Some("同じ割り当てがすでに Space にあります".into()),
-            SpaceAdd::Full => Some(format!("Space は最大 {} 個までです", Space::MAX)),
+            SpaceAdd::Duplicate => Some("同じ割り当てがすでに仮置きにあります".into()),
+            SpaceAdd::Full => Some(format!("仮置きは最大 {} 個までです", Space::MAX)),
         };
         cx.notify();
     }
@@ -1133,23 +1296,6 @@ impl Editor {
         if let (Some(snapshot), Some(position), Some(layer_id)) = (self.snapshot.as_ref(), self.selected, self.layer_id()) {
             // Copy what the key will be once drafts are applied.
             self.copied = self.staged_binding(layer_id, position).or_else(|| snapshot.binding(self.layer, position));
-            cx.notify();
-        }
-    }
-
-    /// Drops every staged draft (local only, no confirmation needed: nothing was sent).
-    pub fn push_undo(&mut self) {
-        self.auto_key = None;
-        model::push_snapshot(&mut self.drafts_undo, &self.drafts.items, 30);
-    }
-
-    /// ⌘Z: back to the drafts as they were before the last change (drop, picker, paste, swap, cancel).
-    pub fn undo_drafts(&mut self, cx: &mut Context<Self>) {
-        if let Some(items) = self.drafts_undo.pop() {
-            self.drafts.items = items;
-            self.auto_key = None;
-            self.notice = Some("直前の下書きの変更を元に戻しました".into());
-            self.reset_draft();
             cx.notify();
         }
     }
@@ -1170,56 +1316,15 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn cancel_drafts(&mut self, cx: &mut Context<Self>) {
-        if !self.drafts.is_empty() {
-            self.push_undo();
-        }
-        self.drafts.clear();
-        self.notice = None;
-        self.reset_draft();
-        cx.notify();
-    }
-
-    pub fn apply_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drafts.is_empty() {
-            return;
-        }
-        if let Some(block) = self.write_block() {
-            self.notice = Some(block.text().into());
-            cx.notify();
-            return;
-        }
-        let edits = self.drafts.items.clone();
-        let dangerous = self.dangerous_drafts();
-        if dangerous == 0 {
-            self.run(Op::Apply(edits), cx);
-            return;
-        }
-        let view = cx.entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            let edits = edits.clone();
-            dialog
-                .title("下書きをキーボードに適用しますか？")
-                .description(format!("ブートローダー・リセット・電源オフ・すべてのBluetooth消去を含む割り当てが {dangerous} 件あります。キーボードの動作に大きく影響します。"))
-                .show_cancel(true)
-                .ok_text("適用")
-                .cancel_text("キャンセル")
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.run(Op::Apply(edits.clone()), cx));
-                    true
-                })
-        });
-    }
-
     pub fn ext_unsaved(&self) -> u32 {
         self.ext.data().map_or(0, |d| d.unsaved)
     }
 
     pub fn confirm_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty = self.snapshot.as_ref().is_some_and(|s| s.dirty);
-        let ext_mask = self.ext_unsaved();
-        if !dirty && self.drafts.is_empty() && ext_mask == 0 {
+        let mut ext_mask = self.ext_unsaved();
+        let ext_drafts = self.ext_draft_count();
+        if !dirty && self.drafts.is_empty() && ext_mask == 0 && ext_drafts == 0 {
             return;
         }
         if let Some(block) = self.write_block() {
@@ -1229,21 +1334,25 @@ impl Editor {
         }
         let edits = self.drafts.items.clone();
         let keymap = dirty || !edits.is_empty();
-        let lines = ext_model::save_summary(edits.len(), dirty, ext_mask);
+        // Unsent extension drafts are sent first, then saved together with the other unsaved features.
+        let (ext_edits, sent_mask) = self.pending_ext_ops();
+        ext_mask |= sent_mask;
+        let lines = ext_model::save_summary_with(edits.len(), dirty, ext_mask, ext_drafts);
         let text = format!("次をキーボードに保存します。\n{}\n保存すると再起動後も残り、保存後は取り消せません。", lines.iter().map(|l| format!("・{l}")).collect::<Vec<_>>().join("\n"));
         let view = cx.entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
             let edits = edits.clone();
+            let ext_edits = ext_edits.clone();
             dialog
                 .title("キーボードに保存しますか？")
                 .description(text.clone())
                 .show_cancel(true)
                 .ok_text("保存")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Primary)
-                .cancel_text("キャンセル")
+                .cancel_text("やめる")
                 .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.run(Op::Save { edits: edits.clone(), keymap, ext_mask }, cx));
+                    view.update(cx, |this, cx| this.run(Op::Save { edits: edits.clone(), keymap, ext_mask, ext_edits: ext_edits.clone() }, cx));
                     true
                 })
         });
@@ -1262,17 +1371,17 @@ impl Editor {
             return;
         }
         let lines = ext_model::discard_summary(keymap, ext_mask);
-        let text = format!("キーボードに適用済みで未保存の変更を、最後に保存した状態へ戻します。\n{}", lines.iter().map(|l| format!("・{l}")).collect::<Vec<_>>().join("\n"));
+        let text = format!("お試し中の変更を、最後に保存した状態へ戻します。\n{}", lines.iter().map(|l| format!("・{l}")).collect::<Vec<_>>().join("\n"));
         let view = cx.entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
             dialog
-                .title("適用済みの未保存の変更を破棄しますか？")
+                .title("保存した状態に戻しますか？")
                 .description(text.clone())
                 .show_cancel(true)
-                .ok_text("破棄")
+                .ok_text("戻す")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
-                .cancel_text("キャンセル")
+                .cancel_text("やめる")
                 .on_ok(move |_, _, cx| {
                     view.update(cx, |this, cx| this.run(Op::Discard { keymap, ext_mask }, cx));
                     true
@@ -1312,7 +1421,7 @@ impl Editor {
             let (title, text, ok) = if save {
                 (format!("{name}をキーボードに保存しますか？"), format!("{name}の未保存の変更を保存します。保存すると再起動後も残り、取り消せません。"), "保存")
             } else {
-                (format!("{name}の未保存の変更を破棄しますか？"), format!("{name}を最後に保存した状態へ戻します。"), "破棄")
+                (format!("{name}を保存した状態に戻しますか？"), format!("{name}を最後に保存した状態へ戻します。"), "戻す")
             };
             dialog
                 .title(title)
@@ -1320,7 +1429,7 @@ impl Editor {
                 .show_cancel(true)
                 .ok_text(ok)
                 .ok_variant(if save { gpui_kit::component::button::ButtonVariant::Primary } else { gpui_kit::component::button::ButtonVariant::Danger })
-                .cancel_text("キャンセル")
+                .cancel_text("やめる")
                 .on_ok(move |_, _, cx| {
                     view.update(cx, |this, cx| this.ext_run(if save { ExtOp::SaveFeature(feature) } else { ExtOp::DiscardFeature(feature) }, cx));
                     true
@@ -1360,14 +1469,15 @@ impl Editor {
             }
         };
         match self.picker_target {
-            PickerTarget::ComboBinding => {
-                if let Some(edit) = self.combo_edit.as_mut() {
-                    edit.binding = Some(binding);
-                }
-            }
-            PickerTarget::MacroStep(i) => {
-                if let Some(step) = self.macro_edit.as_mut().and_then(|m| m.steps.get_mut(i)) {
+            PickerTarget::ComboBinding => self.combo_edit_with(cx, |e| e.binding = Some(binding)),
+            PickerTarget::MacroStep(i) => self.undoable(|this| {
+                if let Some(step) = this.macro_edit.as_mut().and_then(|m| m.steps.get_mut(i)) {
                     step.binding = Some(binding);
+                }
+            }),
+            PickerTarget::Gesture(slot) => {
+                if let Some(position) = self.gesture_position(slot) {
+                    self.stage(position, BehaviorBinding { behavior_id: binding.behavior_id as i32, param1: binding.param1, param2: binding.param2 }, cx);
                 }
             }
             PickerTarget::Key => {}
@@ -1380,10 +1490,22 @@ impl Editor {
 
     // ---- combos
 
+    /// Only one unsent combo (and one unsent macro) is held, so opening another must not drop it.
+    fn keeps_draft(&mut self, draft: bool, what: &str, cx: &mut Context<Self>) -> bool {
+        if draft {
+            self.ext_msg = Some((format!("{what}に下書きがあります。先に［キーボードで試す］か［戻す］を使ってください"), true));
+            cx.notify();
+        }
+        draft
+    }
+
     pub fn combo_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keeps_draft(self.combo_draft(), "同時押し", cx) {
+            return;
+        }
         let Some(data) = self.ext.data() else { return };
         let (Some(info), Some(slot)) = (data.combo_info(), data.free_combo_slot()) else {
-            self.ext_msg = Some(("空いているスロットがありません。不要な同時押しを削除してください".into(), true));
+            self.ext_msg = Some(("これ以上追加できません。不要な同時押しを削除してください".into(), true));
             cx.notify();
             return;
         };
@@ -1396,9 +1518,12 @@ impl Editor {
     }
 
     pub fn combo_open(&mut self, slot: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.combo_edit.as_ref().is_some_and(|e| e.slot == slot) || self.keeps_draft(self.combo_draft(), "同時押し", cx) {
+            return;
+        }
         let Some(combo) = self.ext.data().and_then(|d| d.combos.iter().find(|c| c.slot == slot)).cloned() else { return };
         if ext_model::has_flag(&combo, rpc::pb::ComboFlag::Protected) {
-            self.ext_msg = Some(("この同時押しは Studio の解除に使うため、編集できません".into(), true));
+            self.ext_msg = Some(("この同時押しは Studio ロック解除に使うため、編集できません".into(), true));
             cx.notify();
             return;
         }
@@ -1428,16 +1553,20 @@ impl Editor {
 
     pub fn combo_toggle_position(&mut self, position: u32, cx: &mut Context<Self>) {
         let max = self.ext.data().and_then(|d| d.combo_info()).map_or(6, |i| i.max_keys);
-        if let Some(edit) = self.combo_edit.as_mut() {
-            self.ext_msg = edit.toggle_position(position, max).err().map(|m| (m, true));
-        }
+        self.undoable(|this| {
+            if let Some(edit) = this.combo_edit.as_mut() {
+                this.ext_msg = edit.toggle_position(position, max).err().map(|m| (m, true));
+            }
+        });
         cx.notify();
     }
 
     pub fn combo_edit_with(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ComboEdit)) {
-        if let Some(edit) = self.combo_edit.as_mut() {
-            change(edit);
-        }
+        self.undoable(|this| {
+            if let Some(edit) = this.combo_edit.as_mut() {
+                change(edit);
+            }
+        });
         cx.notify();
     }
 
@@ -1448,23 +1577,12 @@ impl Editor {
         }
     }
 
-    /// Sends the combo being edited (create or full replace of its slot).
-    pub fn combo_submit(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.combo_edit.as_ref() else { return };
-        let problems = self.combo_problems();
-        if let Some(first) = problems.first() {
-            self.ext_msg = Some((first.clone(), true));
-            cx.notify();
-            return;
-        }
-        if let Some(combo) = edit.to_combo() {
-            self.ext_run(ExtOp::SetCombo(combo), cx);
-        }
-    }
-
     // ---- macros
 
     pub fn macro_open(&mut self, slot: u32, cx: &mut Context<Self>) {
+        if self.macro_edit.as_ref().is_some_and(|m| m.slot == slot) || self.keeps_draft(self.macro_draft(), "マクロ", cx) {
+            return;
+        }
         let Some(data) = self.ext.data() else { return };
         let steps_known = data.macro_steps.get(&slot).cloned();
         let has_steps = data.macros.iter().find(|m| m.slot == slot).is_some_and(|m| m.steps > 0);
@@ -1513,6 +1631,8 @@ impl Editor {
             cx.notify();
             return;
         }
+        self.push_undo();
+        let Some(m) = self.macro_edit.as_mut() else { return };
         let at = ext_model::insert_step(&mut m.steps, m.selected, ext_model::default_step(&info));
         m.selected = Some(at);
         self.sync_step_inputs(window, cx);
@@ -1520,22 +1640,29 @@ impl Editor {
     }
 
     pub fn macro_edit_step(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut rpc::pb::MacroStep)) {
-        if let Some(step) = self.macro_edit.as_mut().and_then(|m| m.steps.get_mut(m.selected?)) {
-            change(step);
-        }
+        self.undoable(|this| {
+            if let Some(step) = this.macro_edit.as_mut().and_then(|m| m.steps.get_mut(m.selected?)) {
+                change(step);
+            }
+        });
         cx.notify();
     }
 
     pub fn macro_move_step(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if let Some(m) = self.macro_edit.as_mut()
-            && let Some(i) = m.selected
-        {
-            m.selected = ext_model::move_step(&mut m.steps, i, delta).or(Some(i));
-        }
+        self.undoable(|this| {
+            if let Some(m) = this.macro_edit.as_mut()
+                && let Some(i) = m.selected
+            {
+                m.selected = ext_model::move_step(&mut m.steps, i, delta).or(Some(i));
+            }
+        });
         cx.notify();
     }
 
     pub fn macro_remove_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.macro_edit.as_ref().is_some_and(|m| m.selected.is_some()) {
+            self.push_undo();
+        }
         if let Some(m) = self.macro_edit.as_mut()
             && let Some(i) = m.selected.filter(|i| *i < m.steps.len())
         {
@@ -1557,139 +1684,157 @@ impl Editor {
         }
     }
 
-    pub fn macro_write(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.ext.data().and_then(|d| d.macro_info()).cloned() else { return };
-        let Some(m) = self.macro_edit.as_ref() else { return };
-        if let Some(first) = self.macro_problems().first() {
-            self.ext_msg = Some((first.clone(), true));
-            cx.notify();
-            return;
-        }
-        let op = ExtOp::SetMacro { slot: m.slot, steps: m.steps.clone(), chunk_steps: info.chunk_steps };
-        self.ext_run(op, cx);
-    }
+    // ---- gesture and cursor settings
 
-    // ---- touchpad
-
-    /// Creates (or re-creates) the sliders and inputs when the firmware's pointer info changes, and pushes the
-    /// edited values into them after a reload. Called every frame; it does nothing when nothing changed.
-    pub fn ensure_pointer_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let info = self.ext.data().and_then(|d| d.pointer_info().cloned().map(|i| (i, d.curve_info().cloned())));
-        if info != self.pointer_controls_for {
-            self.pointer_controls.clear();
-            if let Some((info, curve_info)) = &info {
-                let initial = self.pointer_edit.clone().unwrap_or_default();
-                for spec in ext_model::all_specs(info, curve_info.as_ref()) {
-                    let slider = cx.new(|_| SliderState::new().min(spec.min as f32).max(spec.max as f32).step(spec.step as f32).default_value(ext_model::pget(&initial, spec.field) as f32));
+    /// Creates the sliders when the firmware's ranges change and pushes the edited values into them after a
+    /// reload. Called every frame; it does nothing when nothing changed.
+    pub fn ensure_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pointer = self.ext.data().and_then(|d| d.pointer_info().cloned().map(|i| (i, d.curve_info().cloned())));
+        let gesture = self.ext.data().and_then(|d| d.gesture_info().cloned());
+        let wanted = (pointer, gesture);
+        if self.controls_for.as_ref() != Some(&wanted) {
+            self.controls.clear();
+            let mut specs = Vec::new();
+            if let Some(info) = &wanted.1 {
+                let gspecs = ext_model::gesture_specs(info);
+                specs.extend(gspecs.iter().filter_map(|s| Some((Feel::Gesture(s.field), ext_model::gesture_feel(s.field, &gspecs)?))));
+            }
+            if let Some((info, curve)) = &wanted.0 {
+                let pspecs = ext_model::all_specs(info, curve.as_ref());
+                for s in &pspecs {
+                    specs.push((Feel::Pointer(s.field), ext_model::FeelSpec::new(s.min, s.max, ext_model::pointer_default(s.field), false)));
+                }
+                for (feel, mul, div) in [(Feel::CursorSpeed, PField::XyMul, PField::XyDiv), (Feel::ScrollSpeed, PField::ScrollMul, PField::ScrollDiv)] {
+                    let find = |f: PField| pspecs.iter().find(|s| s.field == f);
+                    if let (Some(m), Some(d)) = (find(mul), find(div)) {
+                        let ratio = |a: i32, b: i32| (a.max(1) as i64 * 1000 / b.max(1) as i64) as i32;
+                        specs.push((feel, ext_model::FeelSpec::new(ratio(m.min, d.max), ratio(m.max, d.min), ext_model::speed_default(mul, div), false)));
+                    }
+                }
+            }
+            for (feel, spec) in specs {
+                let slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(spec.standard_pos() as f32));
+                cx.subscribe_in(&slider, window, move |this: &mut Editor, _, event: &SliderEvent, window, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    this.set_feel(feel, ext_model::slider_raw(&spec, value.end() as f64), window, cx);
+                })
+                .detach();
+                let input = matches!(feel, Feel::Gesture(_) | Feel::Pointer(_)).then(|| {
                     let input = cx.new(|cx| InputState::new(window, cx));
-                    let field = spec.field;
-                    let spec_for_slider = spec.clone();
-                    cx.subscribe_in(&slider, window, move |this: &mut Editor, _, event: &SliderEvent, window, cx| {
-                        let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                        let v = ext_model::snap(&spec_for_slider, value.end() as f64);
-                        this.pointer_set(field, v, window, cx);
-                    })
-                    .detach();
                     cx.subscribe_in(&input, window, move |this: &mut Editor, input, event: &InputEvent, window, cx| {
                         if matches!(event, InputEvent::Change)
+                            && input.focus_handle(cx).is_focused(window)
                             && let Ok(v) = input.read(cx).value().trim().parse::<u32>()
                         {
-                            this.pointer_set_from_text(field, v, window, cx);
+                            this.set_feel(feel, v, window, cx);
                         }
                     })
                     .detach();
-                    self.pointer_controls.push(PointerControl { field, slider, input });
-                }
+                    input
+                });
+                self.controls.push(Control { feel, spec, slider, input });
             }
-            self.pointer_controls_for = info;
-            self.pointer_sync = true;
+            self.controls_for = Some(wanted);
+            self.controls_sync = true;
         }
-        if self.pointer_sync {
-            self.pointer_sync = false;
-            if let Some(edit) = self.pointer_edit.clone() {
-                for c in &self.pointer_controls {
-                    let v = ext_model::pget(&edit, c.field);
-                    let (lo, hi) = (c.slider.read(cx).min_value(), c.slider.read(cx).max_value());
-                    c.slider.update(cx, |s, cx| s.set_value((v as f32).clamp(lo, hi), window, cx));
-                    c.input.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
-                }
+        if self.controls_sync {
+            self.controls_sync = false;
+            self.sync_controls(None, window, cx);
+        }
+    }
+
+    /// Writes the edited values into the sliders and inputs. The control being dragged or typed in is left alone.
+    fn sync_controls(&mut self, active: Option<Feel>, window: &mut Window, cx: &mut Context<Self>) {
+        for c in &self.controls {
+            let Some(raw) = self.feel_value(c.feel) else { continue };
+            if Some(c.feel) != active {
+                let pos = ext_model::slider_pos(&c.spec, raw) as f32;
+                c.slider.update(cx, |s, cx| s.set_value(pos, window, cx));
+            }
+            if let Some(input) = c.input.as_ref().filter(|i| !i.focus_handle(cx).is_focused(window)) {
+                input.update(cx, |s, cx| s.set_value(raw.to_string(), window, cx));
             }
         }
     }
 
-    // ---- tap / rim scroll
-
-    /// Creates the number controls when the firmware's gesture info changes and pushes edited values into them.
-    pub fn ensure_gesture_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let info = self.ext.data().and_then(|d| d.gesture_info().cloned());
-        if info != self.gesture_controls_for {
-            self.gesture_controls.clear();
-            if let Some(info) = &info {
-                let initial = self.gesture_edit.clone().unwrap_or_default();
-                for spec in ext_model::gesture_specs(info) {
-                    let slider = cx.new(|_| SliderState::new().min(spec.min as f32).max(spec.max as f32).step(1.0).default_value(ext_model::gget(&initial, spec.field) as f32));
-                    let input = cx.new(|cx| InputState::new(window, cx));
-                    let field = spec.field;
-                    let (lo, hi) = (spec.min, spec.max);
-                    cx.subscribe_in(&slider, window, move |this: &mut Editor, _, event: &SliderEvent, window, cx| {
-                        let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                        this.gesture_set(field, (value.end().round() as i32).clamp(lo, hi) as u32, true, window, cx);
-                    })
-                    .detach();
-                    cx.subscribe_in(&input, window, move |this: &mut Editor, input, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Change)
-                            && let Ok(v) = input.read(cx).value().trim().parse::<u32>()
-                        {
-                            this.gesture_set(field, v, false, window, cx);
-                        }
-                    })
-                    .detach();
-                    self.gesture_controls.push(GestureControl { field, slider, input });
-                }
-            }
-            self.gesture_controls_for = info;
-            self.gesture_sync = true;
-        }
-        if self.gesture_sync {
-            self.gesture_sync = false;
-            if let Some(edit) = self.gesture_edit.clone() {
-                for c in &self.gesture_controls {
-                    let v = ext_model::gget(&edit, c.field);
-                    let (lo, hi) = (c.slider.read(cx).min_value(), c.slider.read(cx).max_value());
-                    c.slider.update(cx, |s, cx| s.set_value((v as f32).clamp(lo, hi), window, cx));
-                    c.input.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
-                }
-            }
+    /// The edited value of a feel slider (speed ratios in thousandths).
+    pub fn feel_value(&self, feel: Feel) -> Option<u32> {
+        match feel {
+            Feel::Gesture(f) => self.gesture_edit.as_ref().map(|p| ext_model::gget(p, f)),
+            _ => self.pointer_edit.as_ref().map(|p| pointer_feel_value(p, feel)),
         }
     }
 
-    /// A slider moved (the number field follows) or a number was typed (the slider follows inside its range).
-    fn gesture_set(&mut self, field: ext_model::GField, value: u32, from_slider: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.gesture_edit.as_mut() else { return };
-        if ext_model::gget(edit, field) == value {
+    /// The saved value of a feel slider.
+    pub fn feel_saved(&self, feel: Feel) -> Option<u32> {
+        let data = self.ext.data()?;
+        match feel {
+            Feel::Gesture(f) => data.gesture.as_ref()?.saved.as_ref().map(|p| ext_model::gget(p, f)),
+            _ => data.pointer.as_ref()?.saved.as_ref().map(|p| pointer_feel_value(p, feel)),
+        }
+    }
+
+    pub fn set_feel(&mut self, feel: Feel, value: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.feel_value(feel) == Some(value) {
             return;
         }
-        ext_model::gset(edit, field, value);
-        if let Some(c) = self.gesture_controls.iter().find(|c| c.field == field) {
-            if from_slider {
-                c.input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
-            } else {
-                let (lo, hi) = (c.slider.read(cx).min_value(), c.slider.read(cx).max_value());
-                c.slider.update(cx, |s, cx| s.set_value((value as f32).clamp(lo, hi), window, cx));
+        if self.undo_feel != Some(feel) {
+            self.push_undo();
+            self.undo_feel = Some(feel);
+        }
+        match feel {
+            Feel::Gesture(f) => {
+                if let Some(p) = self.gesture_edit.as_mut() {
+                    ext_model::gset(p, f, value);
+                }
+                self.sync_gesture_draft();
+            }
+            _ => {
+                let pointer = self.controls_for.as_ref().and_then(|c| c.0.clone());
+                if let (Some(p), Some((info, curve))) = (self.pointer_edit.as_mut(), pointer) {
+                    let specs = ext_model::all_specs(&info, curve.as_ref());
+                    let range = |f: PField| specs.iter().find(|s| s.field == f).map_or((1, 1), |s| (s.min, s.max));
+                    match feel {
+                        Feel::Pointer(f) => {
+                            ext_model::pset(p, f, value);
+                            ext_model::keep_order(p, f);
+                        }
+                        Feel::CursorSpeed => (p.xy_mul, p.xy_div) = ext_model::best_ratio(value as f64 / 1000.0, range(PField::XyMul), range(PField::XyDiv)),
+                        Feel::ScrollSpeed => (p.scroll_mul, p.scroll_div) = ext_model::best_ratio(value as f64 / 1000.0, range(PField::ScrollMul), range(PField::ScrollDiv)),
+                        Feel::Gesture(_) => {}
+                    }
+                }
+                self.sync_pointer_draft();
             }
         }
+        self.sync_controls(Some(feel), window, cx);
         cx.notify();
     }
 
-    pub fn gesture_toggle(&mut self, which: u8, cx: &mut Context<Self>) {
-        if let Some(edit) = self.gesture_edit.as_mut() {
-            match which {
-                0 => edit.tap = !edit.tap,
-                1 => edit.rim = !edit.rim,
-                _ => edit.rim_reverse = !edit.rim_reverse,
-            }
-            cx.notify();
+    /// One switch of the gesture screen.
+    pub fn edit_gesture(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut rpc::pb::TouchGestureParams)) {
+        if self.gesture_edit.is_some() {
+            self.push_undo();
         }
+        if let Some(p) = self.gesture_edit.as_mut() {
+            edit(p);
+        }
+        self.sync_gesture_draft();
+        self.controls_sync = true;
+        cx.notify();
+    }
+
+    /// One switch of the cursor screen.
+    pub fn edit_pointer(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut rpc::pb::PointerParams)) {
+        if self.pointer_edit.is_some() {
+            self.push_undo();
+        }
+        if let Some(p) = self.pointer_edit.as_mut() {
+            edit(p);
+        }
+        self.sync_pointer_draft();
+        self.controls_sync = true;
+        cx.notify();
     }
 
     pub fn gesture_problems(&self) -> Vec<(ext_model::GField, String)> {
@@ -1699,98 +1844,16 @@ impl Editor {
         }
     }
 
-    pub fn gesture_apply(&mut self, cx: &mut Context<Self>) {
-        let (Some(edit), Some(info)) = (self.gesture_edit.clone(), self.ext.data().and_then(|d| d.gesture_info()).cloned()) else { return };
-        if let Some((_, first)) = self.gesture_problems().first() {
-            self.ext_msg = Some((first.clone(), true));
-            cx.notify();
-            return;
-        }
-        self.ext_run(ExtOp::SetGesture(ext_model::gesture_for_send(&edit, &info)), cx);
-    }
-
-    pub fn gesture_revert(&mut self, to_saved: bool, cx: &mut Context<Self>) {
-        let source = self.ext.data().and_then(|d| d.gesture.as_ref()).and_then(|g| if to_saved { g.saved.clone() } else { g.current.clone() });
-        if source.is_some() {
-            self.gesture_edit = source;
-            self.gesture_sync = true;
-        }
-        cx.notify();
-    }
-
-    /// A slider moved: the value goes to the edit copy and into the number field.
-    fn pointer_set(&mut self, field: PField, value: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.pointer_edit.as_mut() else { return };
-        if ext_model::pget(edit, field) == value {
-            return;
-        }
-        ext_model::pset(edit, field, value);
-        if let Some(c) = self.pointer_controls.iter().find(|c| c.field == field) {
-            c.input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
-        }
-        cx.notify();
-    }
-
-    /// A number was typed: kept as typed (validation flags out-of-range values); the slider follows inside its range.
-    fn pointer_set_from_text(&mut self, field: PField, value: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.pointer_edit.as_mut() else { return };
-        if ext_model::pget(edit, field) == value {
-            return;
-        }
-        ext_model::pset(edit, field, value);
-        if let Some(c) = self.pointer_controls.iter().find(|c| c.field == field) {
-            let (lo, hi) = (c.slider.read(cx).min_value(), c.slider.read(cx).max_value());
-            c.slider.update(cx, |s, cx| s.set_value((value as f32).clamp(lo, hi), window, cx));
-        }
-        cx.notify();
-    }
-
     pub fn pointer_problems(&self) -> Vec<(PField, String)> {
-        match (self.pointer_edit.as_ref(), self.ext.data().and_then(|d| d.pointer_info())) {
-            (Some(edit), Some(info)) => ext_model::validate_pointer(edit, info, self.ext.data().and_then(|d| d.curve_info())),
+        match (self.pointer_edit.as_ref(), self.ext.data()) {
+            (Some(edit), Some(data)) => data.pointer_info().map(|info| ext_model::validate_pointer(edit, info, data.curve_info())).unwrap_or_default(),
             _ => Vec::new(),
         }
     }
 
-    pub fn pointer_apply(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.pointer_edit.clone() else { return };
-        if let Some((_, first)) = self.pointer_problems().first() {
-            self.ext_msg = Some((first.clone(), true));
-            cx.notify();
-            return;
-        }
-        // set_pointer replaces everything and a missing curve means STANDARD: always send the whole edit copy
-        // (read from the keyboard, with only the changed items replaced), curve included.
-        let version = self.ext.data().map_or(1, |d| d.info.protocol_version);
-        self.ext_run(ExtOp::SetPointer(ext_model::params_for_send(&edit, version)), cx);
-    }
-
-    /// 方式（滑らか / 従来）を切り替える。使わない方の値は残る。
-    pub fn pointer_set_curve(&mut self, curve: i32, cx: &mut Context<Self>) {
-        if let Some(edit) = self.pointer_edit.as_mut() {
-            edit.curve = curve;
-            cx.notify();
-        }
-    }
-
-    /// 「ゆるやかにする」: 立ち上がりのゆるやかさ(ramp)を、加速が効き始める中心(mid)に合わせる（範囲内に収める）。
-    pub fn pointer_soften(&mut self, cx: &mut Context<Self>) {
-        let ci = self.ext.data().and_then(|d| d.curve_info()).cloned();
-        if let (Some(edit), Some(ci)) = (self.pointer_edit.as_mut(), ci) {
-            edit.ramp_width = ext_model::soften_ramp(edit.mid_speed, &ci);
-            self.pointer_sync = true;
-            cx.notify();
-        }
-    }
-
-    /// Puts the edit copy back to the values currently in effect (or the saved ones).
-    pub fn pointer_revert(&mut self, to_saved: bool, cx: &mut Context<Self>) {
-        let source = self.ext.data().and_then(|d| d.pointer.as_ref()).and_then(|p| if to_saved { p.saved.clone() } else { p.current.clone() });
-        if source.is_some() {
-            self.pointer_edit = source;
-            self.pointer_sync = true;
-        }
-        cx.notify();
+    /// The keymap position of a gesture action slot.
+    pub fn gesture_position(&self, slot: u32) -> Option<usize> {
+        ext_model::gesture_slot_position(self.ext.data()?.gesture_info()?, slot)
     }
 
     pub fn custom_info(&self) -> Option<&BehaviorInfo> {
@@ -1836,7 +1899,6 @@ fn main() {
     }
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        Theme::change(ThemeMode::Light, None, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1320.), px(820.)), cx))),
             window_min_size: Some(size(px(1100.), px(700.))),
@@ -1853,8 +1915,12 @@ fn main() {
             let combo_idle = input(cx, window, "-1 で無効");
             let step_wait = input(cx, window, "ms");
             let step_tap = input(cx, window, "ms");
+            let chooser_search = input(cx, window, "動作を探す");
             let editor = cx.new(|cx| {
                 cx.observe(&palette_search, |_, _, cx| cx.notify()).detach();
+                cx.observe(&chooser_search, |_, _, cx| cx.notify()).detach();
+                view::apply_theme(window, cx);
+                cx.observe_window_appearance(window, |_, window, cx| view::apply_theme(window, cx)).detach();
                 cx.subscribe_in(&search, window, |this: &mut Editor, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.cursor = 0;
@@ -1930,6 +1996,7 @@ fn main() {
                     drafts: Drafts::default(),
                     drafts_undo: Vec::new(),
                     auto_key: None,
+                    undo_feel: None,
                     swap_from: None,
                     worker: (!demo).then(spawn_worker),
                     notice: None,
@@ -1969,14 +2036,21 @@ fn main() {
                     step_wait,
                     step_tap,
                     pointer_edit: None,
-                    pointer_controls: Vec::new(),
-                    pointer_controls_for: None,
-                    pointer_sync: false,
                     gesture_edit: None,
-                    gesture_controls: Vec::new(),
-                    gesture_controls_for: None,
-                    gesture_sync: false,
-                    pointer_rechecked: false,
+                    controls: Vec::new(),
+                    controls_for: None,
+                    controls_sync: false,
+                    gesture_item: ext_model::GItem::Tap,
+                    gesture_dir: None,
+                    chooser: None,
+                    chooser_search,
+                    last_corner: ext_model::GItem::CornerTap,
+                    numbers_open: false,
+                    pad_cell: Rc::new(Cell::new(Bounds::default())),
+                    changes_open: false,
+                    pointer_checks: 0,
+                    gesture_draft: ext_model::GestureDraft::default(),
+                    pointer_draft: ext_model::PointerDraft::default(),
                 };
                 if demo {
                     editor.conn = Conn::Ready;

@@ -2,10 +2,8 @@
 
 use crate::keys::{self, Category, KeyEntry, MODIFIERS};
 use crate::model::*;
-use crate::ext_model;
 use crate::presets;
 use crate::{Busy, Conn, Editor, Nav, Op};
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
@@ -19,33 +17,24 @@ use std::rc::Rc;
 use toucan_studio_probe::{hit_test, key_corners, layout_extent, rounded_polygon};
 use zmk_studio_api::{Behavior, BehaviorRole};
 
-const ACCENT: u32 = 0x007aff;
-const ACCENT_BG: u32 = 0xe6f0ff;
-const TEXT: u32 = 0x1d1d1f;
-const DIM: u32 = 0x6e6e73;
-const BORDER: u32 = 0xc8c8cc;
-const KEY_BORDER: u32 = 0xcfcfd6;
-const BAR: u32 = 0xf1f1f4;
-const PANEL: u32 = 0xfbfbfd;
-const WARN: u32 = 0xc35f00;
-const PURPLE: u32 = 0x5b3fc4;
-const PURPLE_BG: u32 = 0xf0ecfd;
-const PURPLE_BORDER: u32 = 0xd6cdf5;
-const MUTED_BG: u32 = 0xf6f6f8;
-const MUTED_FG: u32 = 0xa0a0a8;
-const GREEN: u32 = 0x28c840;
-const RED: u32 = 0xc62828;
-const GREEN_TEXT: u32 = 0x1e7a34;
-
+mod chrome;
+mod cursor;
 mod ext_view;
+mod gesture;
+mod pad;
+mod palette;
+mod widgets;
 
-const NAV_WIDTH: f32 = 176.0;
-const INSPECTOR_WIDTH: f32 = 360.0;
+pub use palette::apply_theme;
+use palette::{col, pal};
+use widgets::{feel_slider, segmented, state_mark, stroke_open, FeelSlider};
+
 const BOARD_PAD: f32 = 20.0;
 const PALETTE_MIN: f32 = 170.0;
 
-fn col(hex: u32) -> Hsla {
-    rgb(hex).into()
+/// Width of the right pane for a window width.
+fn inspector_width(window: f32) -> f32 {
+    if window < 1200.0 { 340.0 } else { 360.0 }
 }
 
 fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, enabled: bool) -> Stateful<Div> {
@@ -57,24 +46,24 @@ fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, enab
         .border_1()
         .text_size(px(11.5))
         .cursor_pointer()
-        .map(|d| if on { d.bg(col(ACCENT)).border_color(col(ACCENT)).text_color(white()) } else { d.bg(white()).border_color(col(BORDER)).text_color(col(TEXT)) })
+        .map(|d| if on { d.bg(col(pal().accent)).border_color(col(pal().accent)).text_color(white()) } else { d.bg(col(pal().window)).border_color(col(pal().control)).text_color(col(pal().text)) })
         .when(!enabled, |d| d.opacity(0.45).cursor_default())
         .child(label.into())
 }
 
 fn section(title: &str) -> Div {
-    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(col(DIM)).mt(px(2.)).child(title.to_string())
+    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(col(pal().dim)).mt(px(2.)).child(title.to_string())
 }
 
 fn note(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(10.5)).text_color(col(DIM)).child(text.into())
+    div().text_size(px(10.5)).text_color(col(pal().dim)).child(text.into())
 }
 
 fn cap_colors(style: CapStyle) -> (Hsla, Hsla, Hsla) {
     match style {
-        CapStyle::Normal | CapStyle::UserDef => (white(), col(KEY_BORDER), col(TEXT)),
-        CapStyle::Layer => (col(PURPLE_BG), col(PURPLE_BORDER), col(PURPLE)),
-        CapStyle::Muted => (col(MUTED_BG), col(KEY_BORDER), col(MUTED_FG)),
+        CapStyle::Normal | CapStyle::UserDef => (col(pal().card), col(pal().control), col(pal().text)),
+        CapStyle::Layer => (col(pal().layer_soft), col(pal().layer_border), col(pal().layer)),
+        CapStyle::Muted => (col(pal().sunken), col(pal().control), col(pal().dim)),
     }
 }
 
@@ -96,12 +85,12 @@ fn swatch(cap: &Cap, size: f32, dashed: bool) -> Div {
         .rounded(px(6.))
         .bg(bg)
         .border_1()
-        .border_color(if dashed { col(ACCENT) } else { border })
+        .border_color(if dashed { col(pal().accent) } else { border })
         .text_color(fg)
         .overflow_hidden()
         .child(div().text_size(px(main_px)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.1)).whitespace_nowrap().child(main));
     if dashed {
-        d = d.border_dashed().bg(col(ACCENT_BG));
+        d = d.border_dashed().bg(col(pal().accent_soft));
     }
     if let Some(sub) = &cap.sub {
         let sub_px = if user { size * 0.24 } else { size * 0.22 };
@@ -110,7 +99,7 @@ fn swatch(cap: &Cap, size: f32, dashed: bool) -> Div {
             div()
                 .text_size(px(sub_px))
                 .line_height(relative(1.1))
-                .text_color(if cap.sub_is_layer || cap.style == CapStyle::Layer { col(PURPLE) } else if user { col(TEXT) } else { col(DIM) })
+                .text_color(if cap.sub_is_layer || cap.style == CapStyle::Layer { col(pal().layer) } else if user { col(pal().text) } else { col(pal().dim) })
                 .child(sub),
         );
     }
@@ -127,10 +116,10 @@ fn wide_tile(layout: &TileLayout) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .bg(white())
+        .bg(col(pal().window))
         .border_1()
-        .border_color(col(KEY_BORDER))
-        .text_color(col(TEXT))
+        .border_color(col(pal().control))
+        .text_color(col(pal().text))
         .overflow_hidden()
         .children(layout.lines.iter().map(|line| {
             div().text_size(px(layout.size)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.1)).whitespace_nowrap().child(line.clone())
@@ -195,7 +184,7 @@ fn paint_stroke(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: H
 impl KeyPaint {
     fn paint(&self, origin: Point<Pixels>, window: &mut Window) {
         if let Some(ring) = &self.ring {
-            paint_stroke(window, &points(origin, ring), 3.0, col(ACCENT).opacity(0.22), false);
+            paint_stroke(window, &points(origin, ring), 3.0, col(pal().accent).opacity(0.22), false);
         }
         let outline = points(origin, &self.outline);
         paint_fill(window, &outline, self.fill);
@@ -207,7 +196,7 @@ impl KeyPaint {
                     (cx + 3.5 * a.cos(), cy + 3.5 * a.sin())
                 })
                 .collect();
-            paint_fill(window, &points(origin, &circle), col(WARN));
+            paint_fill(window, &points(origin, &circle), col(pal().trial));
         }
     }
 }
@@ -295,9 +284,10 @@ impl Editor {
         if mods.platform {
             match key {
                 "s" => self.confirm_save(window, cx),
+                "enter" => self.try_on_keyboard(window, cx),
                 "z" if !typing => self.undo_drafts(cx),
-                "c" if !typing => self.copy(cx),
-                "v" if !typing => self.paste(cx),
+                "c" if !typing && self.nav == Nav::Keys => self.copy(cx),
+                "v" if !typing && self.nav == Nav::Keys => self.paste(cx),
                 k => {
                     if let Some(n) = is_ascii_digit_key(k) {
                         self.set_layer(n, window, cx);
@@ -307,9 +297,15 @@ impl Editor {
             return;
         }
         match key {
+            "escape" if self.chooser.is_some() => {
+                self.chooser = None;
+                cx.notify();
+            }
             "escape" => self.cancel_draft(window, cx),
             "enter" if !typing => self.enter(window, cx),
-            "down" | "up" => {
+            "down" | "up" if self.nav == Nav::Gesture => self.gesture_step(key == "down", cx),
+            "space" if !typing && self.nav == Nav::Gesture => self.gesture_flip(cx),
+            "down" | "up" if self.nav == Nav::Keys => {
                 let len = self.filtered(cx).len();
                 if len > 0 {
                     self.cursor = if key == "down" { (self.cursor + 1).min(len - 1) } else { self.cursor.saturating_sub(1) };
@@ -333,236 +329,14 @@ impl Editor {
         hit_test(layout_keys, [x, y])
     }
 
-    fn state_label(&self) -> &'static str {
-        if self.demo {
-            return "デモ（書き込み無効）";
-        }
-        match self.conn {
-            Conn::Loading => "確認中",
-            Conn::Disconnected(_) => "未接続",
-            Conn::Locked => "ロック中",
-            Conn::Failed(_) => "通信エラー",
-            Conn::Ready => "解除済み",
-        }
-    }
-
-    // ------------------------------------------------------------ title bar
-
-    fn chip(&self) -> Div {
-        let dot = |hex: u32| div().w(px(8.)).h(px(8.)).rounded_full().bg(col(hex));
-        let (lead, text): (AnyElement, String) = if let Some(busy) = self.busy {
-            (
-                Spinner::new().into_any_element(),
-                if busy == Busy::Reading { "読み込み中…".into() } else { "通信中…".into() },
-            )
-        } else if self.demo {
-            (dot(ACCENT).into_any_element(), "デモ ・ 書き込み無効".into())
-        } else if self.id.is_empty() {
-            (dot(MUTED_FG).into_any_element(), "接続先を選んでください".into())
-        } else {
-            match &self.conn {
-                Conn::Loading => (Spinner::new().into_any_element(), "読み込み中…".into()),
-                Conn::Disconnected(_) => (dot(MUTED_FG).into_any_element(), "未接続".into()),
-                Conn::Locked => (dot(WARN).into_any_element(), "ロック中".into()),
-                Conn::Failed(_) => (dot(RED).into_any_element(), "通信エラー".into()),
-                Conn::Ready => (dot(GREEN).into_any_element(), format!("{} ・ 接続中 ・ 解除済み", if self.device_name.is_empty() { "Toucan" } else { &self.device_name })),
-            }
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(12.))
-            .py(px(3.))
-            .rounded_full()
-            .border_1()
-            .border_color(col(BORDER))
-            .bg(white())
-            .text_size(px(12.))
-            .child(lead)
-            .child(text)
-    }
-
-    fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dirty = self.snapshot.as_ref().is_some_and(|s| s.dirty);
-        let n_drafts = self.drafts.len();
-        let can = self.writable();
-        let ext_mask = self.ext_unsaved();
-        let unsaved_tag = ext_model::unsaved_label(dirty, ext_mask);
-        let any_unsaved = dirty || ext_mask != 0;
-        let chip_tip = format!(
-            "接続先: {}　最終読み込み: {}",
-            if self.demo { "デモデータ".to_string() } else { self.id.clone() },
-            self.snapshot.as_ref().map(|s| s.loaded_at.clone()).unwrap_or_else(|| "—".into())
-        );
-        let _ = window;
-        TitleBar::new().border_0().bg(col(BAR)).child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pr(px(16.))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Toucan Studio"))
-                .child(
-                    self.chip()
-                        .id("chip")
-                        .when(!self.demo, |d| d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.open_device_picker(cx))))
-                        .tooltip(move |window, cx| Tooltip::new(format!("{chip_tip}{}", if cx.has_active_drag() { "" } else { "（クリックで接続先を選ぶ）" })).build(window, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(n_drafts > 0, |d| d.child(Tag::info().child(format!("下書き {n_drafts}件（未適用）"))))
-                        .when_some(unsaved_tag, |d, text| {
-                            let tip = format!("適用済みで未保存: {}", ext_model::save_summary(0, dirty, ext_mask).iter().map(|l| l.split(':').next().unwrap_or("").to_string()).collect::<Vec<_>>().join("・"));
-                            d.child(div().id("unsaved-tag").child(Tag::warning().child(text)).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                        })
-                        .when(self.snapshot.is_some() && self.conn != Conn::Ready && !self.demo, |d| d.child(Tag::secondary().child("読み取り専用")))
-                        .child(
-                            Button::new("reload")
-                                .label("↻")
-                                .tooltip("再読み込み")
-                                .disabled(self.busy.is_some() || self.demo)
-                                .on_click(cx.listener(|this, _, _, cx| this.run(Op::Read, cx))),
-                        )
-                        .child(
-                            Button::new("cancel-drafts")
-                                .label("取消")
-                                .tooltip("下書き（未適用）をすべて取り消します。キーボードは変わりません")
-                                .disabled(n_drafts == 0)
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_drafts(cx))),
-                        )
-                        .child(
-                            Button::new("apply-drafts")
-                                .label("適用")
-                                .tooltip("下書きをキーボードへ送ります。すぐ使えますが、保存するまでは再起動で元に戻ります")
-                                .disabled(n_drafts == 0 || !can)
-                                .on_click(cx.listener(|this, _, window, cx| this.apply_drafts(window, cx))),
-                        )
-                        .child(
-                            Button::new("discard")
-                                .label("破棄")
-                                .tooltip("適用済みで未保存の変更（キー割り当て・同時押し・マクロ・タッチパッド）を、最後に保存した状態へ戻します（下書きは残ります）")
-                                .disabled(!(can && any_unsaved))
-                                .on_click(cx.listener(|this, _, window, cx| this.confirm_discard(window, cx))),
-                        )
-                        .child(
-                            Button::new("save")
-                                .primary()
-                                .label("保存")
-                                .tooltip("下書きがあれば先に適用してから、未保存のキー割り当て・同時押し・マクロ・タッチパッドをまとめてキーボードに保存します。保存後は取り消せません（⌘S）")
-                                .disabled(!(can && (any_unsaved || n_drafts > 0)))
-                                .on_click(cx.listener(|this, _, window, cx| this.confirm_save(window, cx))),
-                        ),
-                ),
-        )
-    }
-
-    // ------------------------------------------------------------ left nav
-
-    fn nav_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ext_state = &self.ext;
-        let item = |nav: Nav, label: &'static str, feature: u32, cx: &mut Context<Self>| {
-            let on = self.nav == nav;
-            let unsupported = feature != 0 && matches!(ext_state, ext_model::Ext::Unsupported(_));
-            let unsaved = feature != 0 && self.ext_unsaved() & feature != 0;
-            div()
-                .id(label)
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .when(on, |d| d.bg(col(ACCENT_BG)).text_color(col(ACCENT)).font_weight(FontWeight::SEMIBOLD))
-                .when(!on && unsupported, |d| d.text_color(col(0x9a9aa1)))
-                .child(label)
-                .when(unsupported, |d| d.child(Tag::secondary().small().child("未対応")))
-                .when(unsaved, |d| d.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col(WARN))))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.nav = nav;
-                    if this.picker_target != crate::PickerTarget::Key {
-                        this.cancel_draft(window, cx);
-                    }
-                    if nav == Nav::Presets {
-                        this.refresh_presets();
-                    }
-                    cx.notify();
-                }))
-        };
-        let lock = if self.demo { "デモ" } else { self.state_label() };
-        div()
-            .w(px(NAV_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .bg(col(BAR))
-            .p(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .text_size(px(13.))
-            .child(div().text_size(px(11.)).text_color(col(DIM)).font_weight(FontWeight::SEMIBOLD).ml(px(8.)).mb(px(6.)).child("編集"))
-            .child(item(Nav::Keys, "キー割り当て", 0, cx))
-            .child(item(Nav::Presets, "プリセット", 0, cx))
-            .child(item(Nav::Combo, "同時押し", crate::rpc::FEATURE_COMBO, cx))
-            .child(item(Nav::Macro, "マクロ", crate::rpc::FEATURE_MACRO, cx))
-            .child(item(Nav::Touchpad, "タッチパッド", crate::rpc::FEATURE_POINTER, cx))
-            .child(
-                div()
-                    .mt_auto()
-                    .px(px(8.))
-                    .text_size(px(11.))
-                    .text_color(col(DIM))
-                    .line_height(relative(1.6))
-                    .child("接続先")
-                    .child(div().text_color(col(TEXT)).font_weight(FontWeight::SEMIBOLD).child("Toucan（Bluetooth）"))
-                    .child(format!("Studio: {lock}")),
-            )
-    }
-
-    // ------------------------------------------------------------ center
-
-    fn layer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.snapshot.as_ref().unwrap();
-        div()
-            .id("layers")
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .overflow_x_scroll()
-            .children(snapshot.keymap.layers.iter().enumerate().map(|(i, layer)| {
-                let on = i == self.layer;
-                let label = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .line_height(relative(1.))
-                    .child(div().text_size(px(10.)).opacity(0.75).child(i.to_string()))
-                    .child(div().child(layer.name.clone()));
-                pill(("layer", i), "", on, true)
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .py(px(0.))
-                    .child(label)
-                    .flex_shrink_0()
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_layer(i, window, cx)))
-            }))
-            .child(div().flex_shrink_0().ml_auto().pl_3().text_size(px(10.5)).text_color(col(DIM)).child("⌘0–⌘9 で切替"))
-    }
-
     fn board(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(snapshot) = self.snapshot.as_ref() else { return div().into_any_element() };
         let layout_keys = &snapshot.layout().keys;
         let ext = layout_extent(layout_keys);
         let vp = window.viewport_size();
-        let avail_w = f32::from(vp.width) - NAV_WIDTH - INSPECTOR_WIDTH - 48.0 - 2.0 * BOARD_PAD - 4.0;
-        // Title bar 34, status bar 28, pane padding 40, layer bar ~30, legend ~70 (two rows when narrow), gaps 28.
-        let avail_h = f32::from(vp.height) - 34.0 - 28.0 - 40.0 - 30.0 - 70.0 - 28.0 - 2.0 * BOARD_PAD - 4.0 - PALETTE_MIN - 14.0;
+        let avail_w = f32::from(vp.width) - chrome::NAV_WIDTH - inspector_width(f32::from(vp.width)) - 48.0 - 2.0 * BOARD_PAD - 4.0;
+        // Toolbar 40, status bar 28, pane padding 40, layer pills ~58 (two rows when narrow), gaps 14.
+        let avail_h = f32::from(vp.height) - 40.0 - 28.0 - 40.0 - 58.0 - 14.0 - 2.0 * BOARD_PAD - 4.0 - PALETTE_MIN - 14.0;
         let unit = (avail_w / (ext[2] - ext[0])).min(avail_h / (ext[3] - ext[1])).clamp(30.0, 72.0);
         self.unit.set(unit);
         let (bw, bh) = ((ext[2] - ext[0]) * unit + 2.0 * BOARD_PAD, (ext[3] - ext[1]) * unit + 2.0 * BOARD_PAD);
@@ -599,13 +373,13 @@ impl Editor {
             let in_swap = swap_pair.is_some_and(|(a, b)| a == i || b == i);
             let cap = if in_swap { Cap { main: "⇄".into(), sub: None, style: CapStyle::Normal, sub_is_layer: false } } else { cap };
             let (fill, border_color, border_width) = if dragging && self.drop_target == Some(i) {
-                if can_write { (col(0xcfe3ff), col(ACCENT), 3.0) } else { (col(0xfde7e7), col(RED), 2.0) }
+                if can_write { (col(pal().accent_soft), col(pal().accent), 3.0) } else { (col(pal().sunken), col(pal().danger), 2.0) }
             } else if selected {
-                (col(ACCENT_BG), col(ACCENT), 2.0)
+                (col(pal().accent_soft), col(pal().accent), 2.0)
             } else if draft_here.is_some() {
-                (col(0xf0f6ff), col(ACCENT), 1.5)
+                (col(pal().accent_soft), col(pal().accent), 1.5)
             } else if hovered {
-                (col(0xededf2), border, 1.0)
+                (col(pal().sunken), border, 1.0)
             } else {
                 (bg, border, 1.0)
             };
@@ -629,7 +403,7 @@ impl Editor {
             let main_size = (if user { 12.0 } else if cap.sub.is_some() { 13.0 } else { 14.0 }) * k;
             let main_text = truncate_chars(&cap.main, 6);
             let (main, main_px) = fit_caption(&main_text, cap_w, main_size, main_size * 0.85);
-            let label_color = if selected { col(TEXT) } else { fg };
+            let label_color = if selected { col(pal().text) } else { fg };
             labels.push(
                 div()
                     .absolute()
@@ -653,7 +427,7 @@ impl Editor {
                                 .line_height(relative(1.15))
                                 .mt(px(1.))
                                 .whitespace_nowrap()
-                                .text_color(if cap.sub_is_layer || cap.style == CapStyle::Layer { col(PURPLE) } else { col(DIM) })
+                                .text_color(if cap.sub_is_layer || cap.style == CapStyle::Layer { col(pal().layer) } else { col(pal().dim) })
                                 .child(sub),
                         )
                     }),
@@ -685,13 +459,13 @@ impl Editor {
                     .py(px(6.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(col(BORDER))
-                    .bg(white())
+                    .border_color(col(pal().control))
+                    .bg(col(pal().window))
                     .shadow_md()
                     .text_size(px(12.))
-                    .text_color(col(TEXT))
+                    .text_color(col(pal().text))
                     .children(lines.into_iter().enumerate().map(|(n, l)| {
-                        div().line_height(px(16.)).when(n == 0, |d| d.text_color(col(DIM)).text_size(px(10.5))).when(n == 2, |d| d.text_color(col(DIM))).child(l)
+                        div().line_height(px(16.)).when(n == 0, |d| d.text_color(col(pal().dim)).text_size(px(10.5))).when(n == 2, |d| d.text_color(col(pal().dim))).child(l)
                     })),
             )
         });
@@ -778,23 +552,23 @@ impl Editor {
             .into_any_element()
     }
 
-    fn legend(&self) -> impl IntoElement {
-        let item = |cap: Cap, label: &'static str, dashed: bool| div().flex().items_center().gap(px(6.)).child(swatch(&cap, 26.0, dashed)).child(label);
+    /// What the keycap looks mean.
+    fn legend(&self) -> Div {
+        let item = |cap: Cap, label: &'static str, dashed: bool| div().flex().items_center().gap(px(8.)).child(swatch(&cap, 26.0, dashed)).child(label);
         let plain = |main: &str| Cap { main: main.into(), ..Cap::default() };
         div()
             .flex()
-            .flex_wrap()
-            .gap(px(14.))
-            .items_center()
-            .text_size(px(11.5))
-            .text_color(col(DIM))
+            .flex_col()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(col(pal().dim))
             .child(item(plain("A"), "通常", false))
             .child(item(Cap { main: "A".into(), sub: Some("⌥".into()), ..Cap::default() }, "上=タップ・下=長押し", false))
             .child(item(Cap { main: "NAV".into(), style: CapStyle::Layer, ..Cap::default() }, "レイヤー", false))
-            .child(item(Cap { main: "▽".into(), style: CapStyle::Muted, ..Cap::default() }, "透過", false))
+            .child(item(Cap { main: "▽".into(), style: CapStyle::Muted, ..Cap::default() }, "下のレイヤーと同じ", false))
             .child(item(Cap { main: "—".into(), style: CapStyle::Muted, ..Cap::default() }, "なし", false))
-            .child(div().flex().items_center().gap(px(6.)).child(div().w(px(9.)).h(px(9.)).rounded_full().bg(col(WARN))).child("適用済み・未保存"))
-            .child(item(plain(""), "下書き（未適用）", true))
+            .child(div().flex().items_center().gap(px(8.)).children(state_mark(false, true)).child("お試し中（未保存）"))
+            .child(item(plain(""), "下書き", true))
     }
 
     /// Choose which keyboard to connect to (no command-line id, or the chip was clicked).
@@ -810,10 +584,10 @@ impl Editor {
                 .p(px(14.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(col(WARN))
-                .bg(col(0xfff8ee))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(col(0x7a3c00)).child("キーボードが見つかりませんでした"))
-                .children(crate::devices::HELP.iter().enumerate().map(|(i, t)| div().text_size(px(12.)).text_color(col(0x7a3c00)).child(format!("{}. {t}", i + 1))))
+                .border_color(col(pal().trial))
+                .bg(col(pal().trial_soft))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(col(pal().trial_text)).child("キーボードが見つかりませんでした"))
+                .children(crate::devices::HELP.iter().enumerate().map(|(i, t)| div().text_size(px(12.)).text_color(col(pal().trial_text)).child(format!("{}. {t}", i + 1))))
                 .when_some(detail, |d, t| d.child(note(format!("詳細: {t}"))))
         };
         let list: AnyElement = match &self.devices {
@@ -835,8 +609,8 @@ impl Editor {
                         .p(px(12.))
                         .rounded(px(10.))
                         .border_1()
-                        .border_color(col(if current { ACCENT } else { 0xe4e4e8 }))
-                        .bg(white())
+                        .border_color(col(if current { pal().accent } else { pal().border }))
+                        .bg(col(pal().window))
                         .child(
                             div()
                                 .flex_1()
@@ -885,67 +659,28 @@ impl Editor {
             .items_center()
             .gap(px(8.))
             .text_center()
-            .child(div().w(px(56.)).h(px(56.)).rounded_full().bg(col(0xececf0)).flex().items_center().justify_center().text_size(px(26.)).child("⌨"))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Toucan に接続していません"))
-            .child(note("Mac の Bluetooth 設定でペアリングし、システム設定 › プライバシーとセキュリティ › Bluetooth で端末アプリを許可してください。").text_size(px(12.)))
+            .child(div().font_weight(FontWeight::BOLD).text_size(px(18.)).child("Toucan に接続していません"))
+            .child(note("Mac の Bluetooth 設定で Toucan を接続してから、もう一度試してください。").text_size(px(13.)))
             .child(note(format!("詳細: {reason}")))
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(Button::new("retry").label("再試行").on_click(cx.listener(|this, _, _, cx| this.run(Op::Read, cx))))
+                    .child(Button::new("retry").label("もう一度試す").on_click(cx.listener(|this, _, _, cx| this.run(Op::Read, cx))))
                     .child(Button::new("pick-device").label("接続先を選ぶ").on_click(cx.listener(|this, _, _, cx| this.open_device_picker(cx)))),
             )
             .into_any_element()
     }
 
+    /// The shape of the gesture list and the pad while the keyboard is read.
     fn loading(&self) -> AnyElement {
         use gpui_kit::component::skeleton::Skeleton;
         div()
-            .mx_auto()
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children((0..3).map(|_| div().flex().gap(px(8.)).children((0..12).map(|i| div().ml(if i == 6 { px(40.) } else { px(0.) }).child(Skeleton::new().w(px(42.)).h(px(42.)).rounded(px(7.))))))) 
-            .into_any_element()
-    }
-
-    fn lock_banner(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Unlock keys of the current firmware: both outer keys of the top row on each hand (positions 0, 1, 10, 11).
-        let cell = |hl: bool, label: &'static str| {
-            div()
-                .w(px(22.))
-                .h(px(22.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(if hl { col(WARN) } else { col(KEY_BORDER) })
-                .bg(if hl { col(WARN) } else { white() })
-                .text_color(if hl { white() } else { col(TEXT) })
-                .text_size(px(10.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(label)
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(Alert::warning("lock", "最上段の左端2キーと右端2キーを同時に押してから［再読み込み］を押してください。").title("キーボード側で編集が許可されていません"))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(3.))
-                    .items_center()
-                    .child(cell(true, "0"))
-                    .child(cell(true, "1"))
-                    .children((2..6).map(|_| cell(false, "")))
-                    .child(div().w(px(14.)))
-                    .children((6..10).map(|_| cell(false, "")))
-                    .child(cell(true, "10"))
-                    .child(cell(true, "11")),
-            )
-            .child(div().flex().child(Button::new("relock").label("再読み込み").on_click(cx.listener(|this, _, _, cx| this.run(Op::Read, cx)))))
+            .justify_center()
+            .gap(px(24.))
+            .child(div().w(px(232.)).flex().flex_col().gap(px(8.)).children((0..10).map(|_| Skeleton::new().w_full().h(px(28.)).rounded(px(6.)))))
+            .child(Skeleton::new().w(px(344.)).h(px(320.)).rounded(px(20.)))
             .into_any_element()
     }
 
@@ -998,8 +733,8 @@ impl Editor {
                 .p(px(12.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(col(0xe4e4e8))
-                .bg(white())
+                .border_color(col(pal().border))
+                .bg(col(pal().window))
                 .child(
                     div()
                         .flex_1()
@@ -1009,8 +744,8 @@ impl Editor {
                         .gap(px(2.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(name))
                         .child(note(detail))
-                        .children(shown.into_iter().map(|w| div().text_size(px(11.)).text_color(col(WARN)).child(format!("⚠ {w}"))))
-                        .when(more > 0, |d| d.child(div().text_size(px(11.)).text_color(col(WARN)).child(format!("…ほか {more} 件の警告")))),
+                        .children(shown.into_iter().map(|w| div().text_size(px(11.)).text_color(col(pal().trial)).child(format!("⚠ {w}"))))
+                        .when(more > 0, |d| d.child(div().text_size(px(11.)).text_color(col(pal().trial)).child(format!("…ほか {more} 件の警告")))),
                 )
                 .child(
                     div()
@@ -1018,7 +753,7 @@ impl Editor {
                         .gap(px(6.))
                         .flex_shrink_0()
                         .child(Button::new(("pl-load", i)).label("読み込み").disabled(!valid || self.snapshot.is_none()).tooltip("現在の実機と違うキーだけを下書きにします（キーボードへは送りません）").on_click(cx.listener(move |this, _, window, cx| this.preset_load(n1.clone(), window, cx))))
-                        .child(Button::new(("pl-rename", i)).label("名前変更").disabled(!valid).on_click(cx.listener(move |this, _, window, cx| this.preset_start_rename(n2.clone(), window, cx))))
+                        .child(Button::new(("pl-rename", i)).label("名前を変更").disabled(!valid).on_click(cx.listener(move |this, _, window, cx| this.preset_start_rename(n2.clone(), window, cx))))
                         .child(Button::new(("pl-delete", i)).label("削除").on_click(cx.listener(move |this, _, window, cx| this.preset_confirm_delete(n3.clone(), window, cx)))),
                 )
         });
@@ -1028,10 +763,13 @@ impl Editor {
             .gap(px(12.))
             .size_full()
             .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("プリセット"))
-            .child(note("今のキー配置（全レイヤー）に名前を付けて保存し、あとで下書きとして読み込めます。読み込んだ内容は「適用」「保存」を押すまでキーボードへ送られません。"))
-            .child(note(format!("保存先: {}", self.preset_dir.display())))
+            .child(note("今のキー割り当て（全レイヤー）に名前を付けて保存し、あとで下書きとして読み込めます。読み込んだ内容は下書きになり、［キーボードで試す］か［保存］を押すまで送られません。"))
+            .child(div().flex().child({
+                let dir = format!("保存先: {}", self.preset_dir.display());
+                div().id("preset-dir").text_size(px(12.)).text_color(col(pal().accent_text)).child("保存先を表示").tooltip(move |window, cx| Tooltip::new(dir.clone()).build(window, cx))
+            }))
             .child(form)
-            .when_some(self.preset_msg.clone(), |d, (m, err)| d.child(div().text_size(px(12.)).text_color(col(if err { RED } else { GREEN_TEXT })).child(m)))
+            .when_some(self.preset_msg.clone(), |d, (m, err)| d.child(div().text_size(px(12.)).text_color(col(if err { pal().danger } else { pal().ok })).child(m)))
             .child(
                 div()
                     .id("preset-list")
@@ -1047,62 +785,35 @@ impl Editor {
             .into_any_element()
     }
 
-    fn center(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut pane = div().flex_1().min_w_0().h_full().p(px(20.)).px(px(24.)).flex().flex_col().gap(px(14.)).overflow_hidden();
+    fn center(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let vp = f32::from(window.viewport_size().width);
+        let side = if vp < 1200.0 { 20.0 } else { 24.0 };
+        let mut pane = div().flex_1().min_w_0().h_full().py(px(20.)).px(px(side)).flex().flex_col().gap(px(14.)).overflow_hidden();
         if self.nav == Nav::Presets {
             return pane.child(self.presets_pane(cx));
         }
         if self.choosing || (self.id.is_empty() && !self.demo) {
             return pane.child(self.device_picker(cx));
         }
-        if self.nav != Nav::Keys {
-            let body = match self.nav {
-                Nav::Combo => self.combos_pane(window, cx),
-                Nav::Macro => self.macros_pane(cx),
-                _ => self.touchpad_pane(cx),
-            };
-            return pane.child(body);
-        }
         match (&self.conn, self.snapshot.is_some()) {
             (Conn::Disconnected(reason), false) => return pane.child(self.disconnected(reason, cx)),
             (Conn::Loading, false) => return pane.child(self.loading()),
             _ => {}
         }
-        if self.conn == Conn::Locked {
-            pane = pane.child(self.lock_banner(cx));
-        }
-        if let Conn::Failed(reason) = &self.conn {
-            let time = self.snapshot.as_ref().map(|s| s.loaded_at.clone()).unwrap_or_default();
-            pane = pane.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(Alert::error(
-                        "fail",
-                        format!("通信できませんでした（{reason}）。表示は {time} 時点の内容です。書き込みは止めています。別の Studio クライアントで同時に編集していないか確認してください。"),
-                    ))
-                    .child(div().flex().child(Button::new("refail").label("再読み込み").on_click(cx.listener(|this, _, _, cx| this.run(Op::Read, cx))))),
-            );
-        }
-        if let Conn::Disconnected(reason) = &self.conn {
-            pane = pane.child(Alert::error("gone", format!("接続できませんでした（{reason}）。表示は前回の内容です。")));
-        }
+        pane = pane.children(self.state_banner(cx));
         if self.snapshot.is_none() {
             return pane;
         }
-        pane.child(self.layer_bar(cx))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(div().bg(col(0xf7f7f9)).border_1().border_color(col(0xe4e4e8)).rounded(px(12.)).child(self.board(window, cx)))
-                    .child(self.legend()),
-            )
-            .child(self.palette(window, cx))
+        match self.nav {
+            Nav::Combo => pane.child(self.combos_pane(window, cx)),
+            Nav::Macro => pane.child(self.macros_pane(cx)),
+            Nav::Gesture => pane.child(self.gesture_pane(window, cx)),
+            Nav::Cursor => pane.child(self.cursor_pane(window, cx)),
+            _ => pane
+                .child(self.layer_bar(true, cx))
+                .child(div().flex_shrink_0().flex().justify_center().child(div().bg(col(pal().sunken)).border_1().border_color(col(pal().border)).rounded(px(12.)).child(self.board(window, cx))))
+                .child(self.palette(window, cx)),
+        }
     }
 
     /// Updates the hovered key; the tooltip appears after the same delay as other tooltips.
@@ -1150,7 +861,7 @@ impl Editor {
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child("キー一覧"))
             .child(div().w(px(220.)).flex_shrink_0().child(Input::new(&self.palette_search).cleanable(true)))
             .child(note("タイルをキーへドラッグすると下書きに追加されます"))
-            .when_some(self.notice.clone(), |d, n| d.child(div().text_size(px(11.)).text_color(col(RED)).child(n)));
+            .when_some(self.notice.clone(), |d, n| d.child(div().text_size(px(11.)).text_color(col(pal().danger)).child(n)));
         let cats = div()
             .flex()
             .flex_wrap()
@@ -1168,7 +879,7 @@ impl Editor {
         // Virtualized, variable-width tiles. The row packing is cached per (query, category, width), so renders
         // during a drag reuse it instead of re-measuring hundreds of labels.
         let vp = window.viewport_size();
-        let panel_w = f32::from(vp.width) - NAV_WIDTH - INSPECTOR_WIDTH - 48.0 - 190.0 - 10.0 - 20.0 - 14.0;
+        let panel_w = f32::from(vp.width) - chrome::NAV_WIDTH - inspector_width(f32::from(vp.width)) - 48.0 - 190.0 - 10.0 - 20.0 - 14.0;
         let width_key = panel_w.max(50.0) as u32;
         let (tiles, rows) = {
             let mut cache = self.palette_cache.borrow_mut();
@@ -1226,8 +937,8 @@ impl Editor {
             .p(px(10.))
             .rounded(px(10.))
             .border_1()
-            .border_color(col(0xe4e4e8))
-            .bg(white())
+            .border_color(col(pal().border))
+            .bg(col(pal().window))
             .child(header)
             .child(cats)
             .child(grid);
@@ -1252,15 +963,15 @@ impl Editor {
                         .h(px(16.))
                         .rounded_full()
                         .border_1()
-                        .border_color(col(BORDER))
-                        .bg(white())
+                        .border_color(col(pal().control))
+                        .bg(col(pal().window))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(10.))
-                        .text_color(col(DIM))
+                        .text_color(col(pal().dim))
                         .cursor_pointer()
-                        .hover(|d| d.bg(col(0xfde7e7)).text_color(col(RED)))
+                        .hover(|d| d.bg(col(pal().sunken)).text_color(col(pal().danger)))
                         .child("×")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.space.remove(i);
@@ -1280,9 +991,9 @@ impl Editor {
             .p(px(10.))
             .rounded(px(10.))
             .border_1()
-            .border_color(col(0xe4e4e8))
-            .bg(col(PANEL))
-            .drag_over::<DragBinding>(|style, _, _, _| style.bg(col(ACCENT_BG)).border_color(col(ACCENT)))
+            .border_color(col(pal().border))
+            .bg(col(pal().panel))
+            .drag_over::<DragBinding>(|style, _, _, _| style.bg(col(pal().accent_soft)).border_color(col(pal().accent)))
             .on_drop::<DragBinding>(cx.listener(|this, dragged: &DragBinding, _, cx| {
                 if let (Some(binding), DragSource::Board(_)) = (dragged.binding, dragged.source) {
                     this.add_to_space(binding, cx);
@@ -1293,13 +1004,13 @@ impl Editor {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child("Space"))
-                    .child(Button::new("space-clear").small().label("全消去").disabled(self.space.slots.is_empty()).on_click(cx.listener(|this, _, _, cx| {
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child("仮置き"))
+                    .child(Button::new("space-clear").small().label("空にする").disabled(self.space.slots.is_empty()).on_click(cx.listener(|this, _, _, cx| {
                         this.space.clear();
                         cx.notify();
                     }))),
             )
-            .child(note("キーをここへドラッグして一時保存。スロットをキーへドラッグすると書き込みます（スロットは残ります）。"))
+            .child(note("キーをここへドラッグして一時保存します。ここからキーへドラッグすると割り当てられます（元のキーは残ります）。"))
             .child(
                 div()
                     .id("space-slots")
@@ -1312,7 +1023,7 @@ impl Editor {
                             .flex_wrap()
                             .gap(px(8.))
                             .pt(px(4.))
-                            .when(self.space.slots.is_empty(), |d| d.child(note("（空）")))
+                            .when(self.space.slots.is_empty(), |d| d.child(note("キーをここへドラッグ")))
                             .children(slots),
                     ),
             )
@@ -1360,11 +1071,11 @@ impl Editor {
                 div()
                     .h(px(192.))
                     .border_1()
-                    .border_color(col(0xd6d6db))
+                    .border_color(col(pal().border))
                     .rounded(px(8.))
-                    .bg(white())
+                    .bg(col(pal().window))
                     .overflow_hidden()
-                    .when(count == 0, |d| d.child(div().p(px(12.)).text_color(col(DIM)).child("該当するキーがありません")))
+                    .when(count == 0, |d| d.child(div().p(px(12.)).text_color(col(pal().dim)).child("該当するキーがありません")))
                     .when(count > 0, |d| {
                         d.child(
                             uniform_list("key-list", count, move |range, _, _| {
@@ -1381,12 +1092,12 @@ impl Editor {
                                             .gap(px(8.))
                                             .px(px(8.))
                                             .cursor_pointer()
-                                            .when(cursor_on && i == cursor, |d| d.bg(col(0xe9e9ef)))
-                                            .when(current == Some(usage), |d| d.bg(col(ACCENT_BG)))
-                                            .hover(|d| d.bg(col(0xf0f4ff)))
+                                            .when(cursor_on && i == cursor, |d| d.bg(col(pal().border)))
+                                            .when(current == Some(usage), |d| d.bg(col(pal().accent_soft)))
+                                            .hover(|d| d.bg(col(pal().accent_soft)))
                                             .child(swatch(&Cap { main: entry.cap.clone(), ..Cap::default() }, 24.0, false))
                                             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(entry.ja.clone()))
-                                            .child(div().text_size(px(10.5)).text_color(col(DIM)).font_family("Menlo").child(entry.zmk.clone()))
+                                            .child(div().text_size(px(10.5)).text_color(col(pal().dim)).font_family("Menlo").child(entry.zmk.clone()))
                                             .on_click(move |event: &ClickEvent, window, cx| {
                                                 let double = event.click_count() >= 2;
                                                 view.update(cx, |this, cx| {
@@ -1430,7 +1141,7 @@ impl Editor {
                     .rounded(px(8.))
                     .border_1()
                     .cursor_pointer()
-                    .map(|d| if on { d.bg(col(ACCENT_BG)).border_color(col(ACCENT)).text_color(col(ACCENT)) } else { d.bg(white()).border_color(col(BORDER)) })
+                    .map(|d| if on { d.bg(col(pal().accent_soft)).border_color(col(pal().accent)).text_color(col(pal().accent_text)) } else { d.bg(col(pal().window)).border_color(col(pal().control)) })
                     .child(div().text_size(px(17.)).child(glyph))
                     .child(div().text_size(px(9.)).opacity(0.8).whitespace_nowrap().child(name))
                     .on_click(cx.listener(move |this, _, _, cx| this.edit_draft_with(true, cx, |d| d.toggle_modifier(bit))))
@@ -1442,7 +1153,7 @@ impl Editor {
                     .flex_shrink_0()
                     .rounded(px(7.))
                     .border_1()
-                    .border_color(col(BORDER))
+                    .border_color(col(pal().control))
                     .overflow_hidden()
                     .children([("左", false), ("右", true)].map(|(label, is_right)| {
                         div()
@@ -1450,7 +1161,7 @@ impl Editor {
                             .px(px(12.))
                             .py(px(4.))
                             .cursor_pointer()
-                            .when(right == is_right, |d| d.bg(col(ACCENT_BG)).text_color(col(ACCENT)).font_weight(FontWeight::SEMIBOLD))
+                            .when(right == is_right, |d| d.bg(col(pal().accent_soft)).text_color(col(pal().accent_text)).font_weight(FontWeight::SEMIBOLD))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(cx, |d| d.right = is_right)))
                     })),
@@ -1486,10 +1197,10 @@ impl Editor {
             .rounded(px(7.))
             .border_1()
             .cursor_pointer()
-            .map(|d| if on { d.bg(col(ACCENT_BG)).border_color(col(ACCENT)) } else { d.bg(white()).border_color(col(BORDER)) })
+            .map(|d| if on { d.bg(col(pal().accent_soft)).border_color(col(pal().accent)) } else { d.bg(col(pal().window)).border_color(col(pal().control)) })
             .when(!enabled, |d| d.opacity(0.45).cursor_default())
-            .child(div().mt(px(3.)).w(px(10.)).h(px(10.)).flex_shrink_0().rounded_full().border_1().border_color(col(if on { ACCENT } else { DIM })).when(on, |d| d.bg(col(ACCENT))))
-            .child(div().child(div().child(label.into())).when_some(desc, |d, t| d.child(div().text_size(px(10.5)).text_color(col(DIM)).child(t))))
+            .child(div().mt(px(3.)).w(px(10.)).h(px(10.)).flex_shrink_0().rounded_full().border_1().border_color(col(if on { pal().accent } else { pal().dim })).when(on, |d| d.bg(col(pal().accent))))
+            .child(div().child(div().child(label.into())).when_some(desc, |d, t| d.child(div().text_size(px(10.5)).text_color(col(pal().dim)).child(t))))
     }
 
     fn layer_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1512,7 +1223,7 @@ impl Editor {
             }))
             .child(section("レイヤー"))
             .child(self.layer_choices(cx))
-            .when(action == LayerAction::To && draft.layer.is_some() && draft.layer != base_id, |d| d.child(div().text_size(px(11.)).text_color(col(WARN)).child("戻る手段があるか確認してください")))
+            .when(action == LayerAction::To && draft.layer.is_some() && draft.layer != base_id, |d| d.child(div().text_size(px(11.)).text_color(col(pal().trial)).child("戻る手段があるか確認してください")))
             .when(action == LayerAction::Tap, |d| d.child(section("タップ時のキー")).child(self.key_picker(cx)))
             .into_any_element()
     }
@@ -1526,7 +1237,7 @@ impl Editor {
         for (i, item) in items.iter().enumerate() {
             if item.group != group {
                 group = item.group;
-                out = out.child(div().mt(px(4.)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(col(DIM)).child(group));
+                out = out.child(div().mt(px(4.)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(col(pal().dim)).child(group));
             }
             let chosen = match (&draft.special, &item.special) {
                 (Some(Special::Fixed(a)), Special::Fixed(b)) => match (a, b) {
@@ -1550,8 +1261,8 @@ impl Editor {
                     .px(px(8.))
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(chosen, |d| d.bg(col(ACCENT_BG)))
-                    .hover(|d| d.bg(col(0xf0f4ff)))
+                    .when(chosen, |d| d.bg(col(pal().accent_soft)))
+                    .hover(|d| d.bg(col(pal().accent_soft)))
                     .child(swatch(&cap, 26.0, false))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(item.label.clone()))
                     .when(item.danger, |d| d.child(Tag::danger().small().child("注意")))
@@ -1572,8 +1283,8 @@ impl Editor {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().id("special-list").max_h(px(230.)).overflow_y_scroll().border_1().border_color(col(0xd6d6db)).rounded(px(8.)).bg(white()).p(px(4.)).child(out))
-            .when(moving, |d| d.child(section("移動量・スクロール量（空欄なら既定値）")).child(div().w(px(190.)).child(Input::new(&self.amount))))
+            .child(div().id("special-list").max_h(px(230.)).overflow_y_scroll().border_1().border_color(col(pal().border)).rounded(px(8.)).bg(col(pal().window)).p(px(4.)).child(out))
+            .when(moving, |d| d.child(section("移動量・スクロール量（空欄なら標準）")).child(div().w(px(190.)).child(Input::new(&self.amount))))
             .when(keyed, |d| d.child(section("キー")).child(self.key_picker(cx)))
             .into_any_element()
     }
@@ -1586,7 +1297,7 @@ impl Editor {
         let both_keys = kinds == [ParamKind::Keycode, ParamKind::Keycode];
         let mut out = div().flex().flex_col().gap(px(6.)).child(section("動作")).child(
             div().flex().flex_wrap().gap(px(5.)).children(customs.into_iter().map(|(id, name)| {
-                pill(("custom", id as usize), name, draft.custom == Some(id), true).on_click(cx.listener(move |this, _, window, cx| {
+                pill(("custom", id as usize), crate::model::behavior_name(&name).to_string(), draft.custom == Some(id), true).on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_draft(cx, |d| {
                         if d.custom != Some(id) {
                             d.custom = Some(id);
@@ -1617,8 +1328,8 @@ impl Editor {
                             .rounded(px(7.))
                             .border_1()
                             .cursor_pointer()
-                            .map(|d| if draft.slot == slot || (draft.slot == Slot::Main && position == 0) { d.border_color(col(ACCENT)).bg(col(ACCENT_BG)) } else { d.border_color(col(BORDER)).bg(white()) })
-                            .child(div().w(px(44.)).text_size(px(11.)).text_color(col(DIM)).child(title))
+                            .map(|d| if draft.slot == slot || (draft.slot == Slot::Main && position == 0) { d.border_color(col(pal().accent)).bg(col(pal().accent_soft)) } else { d.border_color(col(pal().control)).bg(col(pal().window)) })
+                            .child(div().w(px(44.)).text_size(px(11.)).text_color(col(pal().dim)).child(title))
                             .child(div().child(current.map(keys::key_name).unwrap_or_else(|| "（未選択）".into())))
                             .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(cx, |d| d.slot = slot))),
                     );
@@ -1654,7 +1365,7 @@ impl Editor {
             }
         }
         out.when(kinds.contains(&ParamKind::Keycode), |d| d.child(section("キー")).child(self.key_picker(cx)))
-            .child(note("タイミングなどの動作設定はファームウェア側の定義で、ここでは変えられません。"))
+            .child(note("タイミングなどの動作設定はファーム側の定義で、ここでは変えられません。"))
             .into_any_element()
     }
 
@@ -1693,9 +1404,9 @@ impl Editor {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(self.radio("trans", draft.transparent, catalog.has(BehaviorRole::Transparent), "透過 ▽", Some("下のレイヤーの割り当てを使う")).on_click(cx.listener(|this, _, _, cx| this.edit_draft(cx, |d| d.transparent = true))))
+                .child(self.radio("trans", draft.transparent, catalog.has(BehaviorRole::Transparent), "下のレイヤーと同じ ▽", Some("下のレイヤーの割り当てを使う")).on_click(cx.listener(|this, _, _, cx| this.edit_draft(cx, |d| d.transparent = true))))
                 .child(self.radio("none", !draft.transparent, catalog.has(BehaviorRole::None), "なし —", Some("何もしない")).on_click(cx.listener(|this, _, _, cx| this.edit_draft(cx, |d| d.transparent = false))))
-                .when(draft.transparent && own_is_base, |d| d.child(div().text_size(px(11.)).text_color(col(WARN)).child("BASE では透過は「なし」と同じ動きになります")))
+                .when(draft.transparent && own_is_base, |d| d.child(div().text_size(px(11.)).text_color(col(pal().trial)).child("BASE では「下のレイヤーと同じ」は「なし」と同じ動きになります")))
                 .into_any_element(),
         };
         div()
@@ -1715,19 +1426,28 @@ impl Editor {
             .into_any_element()
     }
 
-    fn inspector(&self, cx: &mut Context<Self>) -> AnyElement {
-        if matches!(self.nav, Nav::Combo | Nav::Macro | Nav::Touchpad) {
-            return self.ext_inspector(cx);
-        }
-        self.key_inspector(cx).into_any_element()
+    /// The right pane of the screen, when it has one.
+    fn inspector(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let shell = div()
+            .w(px(inspector_width(f32::from(window.viewport_size().width))))
+            .flex_shrink_0()
+            .h_full()
+            .bg(col(pal().panel))
+            .flex()
+            .flex_col();
+        Some(match self.nav {
+            Nav::Keys => shell.text_size(px(12.)).child(self.key_inspector(cx)),
+            Nav::Combo => shell.child(self.ext_inspector(cx)),
+            Nav::Macro => shell.child(self.ext_inspector(cx)),
+            Nav::Gesture => shell.child(self.gesture_inspector(cx)),
+            Nav::Cursor | Nav::Presets => return None,
+        })
     }
 
-    fn key_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = div().w(px(INSPECTOR_WIDTH)).flex_shrink_0().h_full().bg(col(PANEL)).flex().flex_col().text_size(px(12.));
-        let (Some(snapshot), Some(position)) = (self.snapshot.as_ref(), self.selected) else {
-            return shell.child(
-                div().m_auto().flex().flex_col().items_center().gap(px(6.)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child("キーを選択してください")).child(note("キーボード図のキーをクリックすると、割り当てを確認・変更できます。")),
-            );
+    fn key_inspector(&self, cx: &mut Context<Self>) -> Div {
+        let shell = div().size_full().flex().flex_col();
+        let (Some(snapshot), Some(position)) = (self.snapshot.as_ref(), self.selected.filter(|&p| !self.is_gesture_position(p))) else {
+            return shell.p(px(16.)).gap(px(12.)).child(div().font_weight(FontWeight::BOLD).text_size(px(14.)).child("キーを選んでください")).child(self.legend());
         };
         let layers = snapshot.layer_list();
         let current = self.current().unwrap_or(Assignment::NoKey);
@@ -1740,44 +1460,35 @@ impl Editor {
             [("種別".to_string(), description.kind.clone()), ("動作".to_string(), description.behavior.clone())]
                 .into_iter()
                 .chain(description.params.iter().cloned())
-                .map(|(k, v)| div().flex().gap(px(8.)).child(div().w(px(48.)).flex_shrink_0().text_color(col(DIM)).child(k)).child(div().flex_1().min_w_0().child(v))),
+                .map(|(k, v)| div().flex().gap(px(8.)).child(div().w(px(48.)).flex_shrink_0().text_color(col(pal().dim)).child(k)).child(div().flex_1().min_w_0().child(v))),
         );
         let footer = div()
             .flex()
             .flex_col()
             .gap(px(6.))
-            .p(px(12.))
-            .bg(col(PANEL))
-            .border_t_1()
-            .border_color(col(0xe4e4e8))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(col(0xd6d6db))
-                    .bg(col(0xf4f4f7))
-                    .child(swatch(&current.cap(&layers), 34.0, false))
-                    .child("→")
-                    .child(match &pending {
-                        Some(a) => swatch(&a.cap(&layers), 34.0, true),
-                        None => swatch(&Cap { main: "".into(), ..Cap::default() }, 34.0, true).opacity(0.5),
-                    })
-                    .child(div().flex_1().min_w_0().text_size(px(11.5)).child(pending.as_ref().map(|a| a.summary(&layers)).unwrap_or_else(|| "変更なし".into()))),
-            )
+            .m(px(12.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(col(pal().border))
+            .bg(col(pal().window))
+            .when_some(pending.as_ref(), |d, a| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(swatch(&current.cap(&layers), 34.0, false))
+                        .child("→")
+                        .child(swatch(&a.cap(&layers), 34.0, true))
+                        .child(div().flex_1().min_w_0().text_size(px(12.)).child(a.summary(&layers))),
+                )
+            })
             .when(incomplete, |d| d.child(note("必要な項目を選ぶと、すぐ下書きに反映されます")))
-            .when_some(self.notice.clone(), |d, n| d.child(div().text_size(px(11.)).text_color(col(RED)).child(n)))
-            .child(note(if self.demo { "デモ表示: 下書きは作れますが、キーボードへは適用できません。" } else { "選ぶとすぐ下書きに入ります（⌘Z で戻せます）。ツールバーの「適用」でキーボードへ送り、「保存」で残します。" }))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(Button::new("cancel").label("この下書きを取り消す").tooltip("このキーをキーボードの値に戻します（⌘Z で元に戻せます）").disabled(!staged).on_click(cx.listener(|this, _, _, cx| this.discard_key_draft(cx)))),
-            );
+            .when_some(self.notice.clone(), |d, n| d.child(div().text_size(px(11.)).text_color(col(pal().danger)).child(n)))
+            .when(staged, |d| {
+                d.child(div().flex().justify_end().child(Button::new("cancel").label("元に戻す").tooltip("このキーの変更をやめ、キーボードに入っている割り当てに戻します（⌘Z で取り消せます）").on_click(cx.listener(|this, _, _, cx| this.discard_key_draft(cx)))))
+            });
         shell
             .child(
                 div()
@@ -1796,8 +1507,8 @@ impl Editor {
                             .gap(px(8.))
                             .flex_wrap()
                             .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child(format!("キー {}", position + 1)))
-                            .when_some(position_description(position, key_count), |d, t| d.child(div().text_color(col(DIM)).child(t)))
-                            .child(div().px(px(7.)).rounded(px(6.)).border_1().border_color(col(PURPLE_BORDER)).bg(col(PURPLE_BG)).text_color(col(PURPLE)).text_size(px(11.)).child(layers.get(self.layer).map(|(_, n)| n.clone()).unwrap_or_default()))
+                            .when_some(position_description(position, key_count), |d, t| d.child(div().text_color(col(pal().dim)).child(t)))
+                            .child(div().px(px(7.)).rounded(px(6.)).border_1().border_color(col(pal().layer_border)).bg(col(pal().layer_soft)).text_color(col(pal().layer)).text_size(px(11.)).child(layers.get(self.layer).map(|(_, n)| n.clone()).unwrap_or_default()))
                             .child(
                                 div()
                                     .w_full()
@@ -1812,43 +1523,9 @@ impl Editor {
                     .child(rows)
                     .child(self.picker(cx)),
             )
-            .child(footer)
+            .when(pending.is_some() || staged || incomplete || self.notice.is_some(), |d| d.child(footer))
     }
 
-    // ------------------------------------------------------------ status bar
-
-    fn status_bar(&self, dragging: bool) -> impl IntoElement {
-        let target = self.hover.or(self.selected);
-        let swap = if dragging { self.swap_from.zip(self.drop_target).filter(|(a, b)| a != b) } else { None };
-        let text = match (self.snapshot.as_ref(), target) {
-            (Some(s), _) if swap.is_some() => {
-                let (a, b) = swap.unwrap_or_default();
-                let layers = s.layer_list();
-                let name = |p: usize| {
-                    let main = self.layer_id().and_then(|l| self.staged_binding(l, p)).map(|b| decode(&s.catalog, &b)).or_else(|| s.assignment(self.layer, p)).map(|x| x.cap(&layers).main).unwrap_or_default();
-                    format!("キー {} {}", p + 1, main)
-                };
-                format!("{} ⇄ {} を入れ替え", name(a), name(b))
-            }
-            (Some(s), Some(p)) => s.assignment(self.layer, p).map(|a| format!("キー {}: {}", p + 1, a.summary(&s.layer_list()))).unwrap_or_default(),
-            _ => String::new(),
-        };
-        let lock = self.state_label();
-        let loaded = self.snapshot.as_ref().map(|s| format!("{} に読み込み", s.loaded_at)).unwrap_or_default();
-        div()
-            .flex_shrink_0()
-            .h(px(28.))
-            .px(px(16.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(col(BAR))
-            .text_size(px(11.))
-            .text_color(col(DIM))
-            .child(div().w(px(260.)).child(format!("Toucan · Bluetooth · {lock}")))
-            .child(loaded)
-            .child(div().w(px(420.)).text_right().overflow_hidden().whitespace_nowrap().child(text))
-    }
 }
 
 /// Optional frame statistics (`TOUCAN_PERF=1`): renders per second during a drag, mean time between renders,
@@ -1894,21 +1571,22 @@ impl Perf {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = std::time::Instant::now();
-        if self.nav == Nav::Touchpad {
-            self.ensure_pointer_controls(window, cx);
-            self.ensure_gesture_controls(window, cx);
+        if matches!(self.nav, Nav::Gesture | Nav::Cursor) {
+            self.ensure_controls(window, cx);
         }
+        let inspector = self.inspector(window, cx);
         let tree = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(white())
-            .text_color(col(TEXT))
+            .bg(col(pal().window))
+            .text_color(col(pal().text))
             .text_size(px(13.))
+            .line_height(px(20.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
-            .child(self.title_bar(window, cx))
-            .child(div().flex_1().min_h_0().flex().child(self.nav_pane(cx)).child(self.center(window, cx)).child(self.inspector(cx)))
+            .child(self.title_bar(cx))
+            .child(div().flex_1().min_h_0().flex().child(self.nav_pane(cx)).child(self.center(window, cx)).children(inspector))
             .child(self.status_bar(cx.has_active_drag()));
         if self.perf_on {
             self.perf.borrow_mut().record(started, cx.has_active_drag());

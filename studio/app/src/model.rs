@@ -247,7 +247,7 @@ pub fn decode(catalog: &Catalog, binding: &BehaviorBinding) -> Assignment {
 impl Assignment {
     pub fn to_binding(&self, catalog: &Catalog) -> Result<BehaviorBinding, String> {
         let by_role = |role: BehaviorRole| {
-            catalog.by_role(role).map(|b| b.id).ok_or_else(|| format!("このキーボードには「{}」の動作がありません", role.label()))
+            catalog.by_role(role).map(|b| b.id).ok_or_else(|| format!("このキーボードには「{}」の動作がありません", behavior_name(role.label())))
         };
         let make = |id: i32, param1: u32, param2: u32| BehaviorBinding { behavior_id: id, param1, param2 };
         Ok(match self {
@@ -360,6 +360,40 @@ fn pointing_dir(x: i16, y: i16, up_is_negative: bool) -> &'static str {
     }
 }
 
+/// The display name of a behavior, from the name the keyboard (or the API's role label) sends.
+/// Names this app does not know are shown as received.
+pub fn behavior_name(name: &str) -> &str {
+    match name {
+        "Key Press" => "キー入力",
+        "Key Toggle" => "キーの押しっぱなし切り替え",
+        "Mod-Tap" => "長押し＋タップ",
+        "Layer-Tap" => "長押しでレイヤー",
+        "Momentary Layer" => "押している間だけレイヤー",
+        "Toggle Layer" => "レイヤーの切り替え",
+        "To Layer" => "レイヤーへ移動",
+        "Sticky Layer" => "次の1キーだけレイヤー",
+        "Sticky Key" => "次の1キーだけ修飾",
+        "Transparent" => "下のレイヤーと同じ",
+        "None" => "なし",
+        "Mouse Key" | "Mouse Key Press" => "マウスボタン",
+        "Mouse Move" | "mouse_move" => "ポインタ移動",
+        "Mouse Scroll" | "mouse_scroll" => "スクロール",
+        "Studio Unlock" => "Studio ロック解除",
+        "Bluetooth" => "Bluetooth",
+        "External Power" => "外部電源",
+        "Output Selection" => "出力先",
+        "Backlight" => "バックライト",
+        "Underglow" => "底面ライト",
+        "Caps Word" => "単語だけ大文字",
+        "Key Repeat" => "直前のキーを繰り返す",
+        "Reset" => "再起動",
+        "Bootloader" => "ブートローダー",
+        "Soft Off" | "z_so_off" => "電源オフ",
+        "Grave Escape" | "Grave/Escape" => "Esc と `",
+        other => other,
+    }
+}
+
 /// (cap text, Japanese list label) for built-in behaviors without a key/layer parameter.
 pub fn special_text(behavior: &Behavior) -> (String, String) {
     use Behavior as B;
@@ -468,7 +502,7 @@ impl Assignment {
             Self::Transparent => Cap { main: "▽".into(), style: CapStyle::Muted, ..Cap::default() },
             Self::NoKey => Cap { main: "—".into(), style: CapStyle::Muted, ..Cap::default() },
             Self::Unknown { .. } => Cap { main: "?".into(), style: CapStyle::Muted, ..Cap::default() },
-            Self::Macro(slot) => Cap { main: format!("M{slot}"), sub: Some("マクロ".into()), ..Cap::default() },
+            Self::Macro(slot) => Cap { main: format!("M{}", slot + 1), sub: Some("マクロ".into()), ..Cap::default() },
             Self::Gesture(mode) => Cap { main: format!("TG{}", gesture_mode_short(*mode)), sub: Some("タッチ".into()), ..Cap::default() },
             Self::Custom { name, p1, p2, .. } => match (p1, p2) {
                 (BehaviorParam::Keycode(hold), BehaviorParam::Keycode(tap)) => Cap::two(key(*tap), key(*hold)),
@@ -557,17 +591,6 @@ impl Drafts {
     /// Forgets drafts that were sent. A key edited again while the send was in flight keeps its newer draft.
     pub fn retire(&mut self, sent: &[DraftEdit]) {
         self.items.retain(|d| !sent.contains(d));
-    }
-}
-
-/// Undo stack of draft states: a snapshot is pushed before each change to the drafts.
-pub fn push_snapshot(stack: &mut Vec<Vec<DraftEdit>>, items: &[DraftEdit], cap: usize) {
-    if stack.last().is_some_and(|last| last.as_slice() == items) {
-        return;
-    }
-    stack.push(items.to_vec());
-    if stack.len() > cap {
-        stack.remove(0);
     }
 }
 
@@ -815,30 +838,32 @@ impl Assignment {
         let (kind, behavior, params): (&str, String, Vec<(String, String)>) = match self {
             Self::Key(u) => (
                 if self.kind() == Kind::Shortcut { "ショートカット" } else { "キー" },
-                "Key Press".into(),
+                behavior_name("Key Press").into(),
                 pair("キー", &keys::key_name(*u)),
             ),
-            Self::KeyToggle(u) => ("特殊", "Key Toggle".into(), pair("キー", &keys::key_name(*u))),
-            Self::StickyKey(u) => ("特殊", "Sticky Key".into(), pair("キー", &keys::key_name(*u))),
-            Self::Layer(action, id) => ("レイヤー", action.role().label().into(), pair("レイヤー", &layer_name(layers, *id))),
+            Self::KeyToggle(u) => ("マウス・接続", behavior_name("Key Toggle").into(), pair("キー", &keys::key_name(*u))),
+            Self::StickyKey(u) => ("マウス・接続", behavior_name("Sticky Key").into(), pair("キー", &keys::key_name(*u))),
+            Self::Layer(action, id) => ("レイヤー", behavior_name(action.role().label()).into(), pair("レイヤー", &layer_name(layers, *id))),
             Self::LayerTap(id, tap) => (
                 "レイヤー",
-                "Layer-Tap".into(),
+                behavior_name("Layer-Tap").into(),
                 vec![("長押し".into(), layer_name(layers, *id)), ("タップ".into(), keys::key_name(*tap))],
             ),
             Self::ModTap(hold, tap) => (
-                "Mod-Tap",
-                "Mod-Tap".into(),
+                "長押し＋タップ",
+                behavior_name("Mod-Tap").into(),
                 vec![("長押し".into(), keys::key_name(*hold)), ("タップ".into(), keys::key_name(*tap))],
             ),
-            Self::Special(b) => (
-                "特殊",
-                b.role().map(|r| r.label().to_string()).unwrap_or_default(),
-                pair("内容", &special_text(b).1),
-            ),
-            Self::Transparent => ("透過", "Transparent".into(), pair("説明", "下のレイヤーの割り当てを使う")),
-            Self::NoKey => ("なし", "None".into(), pair("説明", "何もしない")),
-            Self::Macro(slot) => ("マクロ", "Runtime Macro（&rtm）".into(), pair("スロット", &slot.to_string())),
+            Self::Special(b) => {
+                let name = b.role().map(|r| behavior_name(r.label()).to_string()).unwrap_or_default();
+                let text = special_text(b).1;
+                // "Studio ロック解除" says it all: no second line with the same words.
+                let params = if text == name { Vec::new() } else { pair("内容", &text) };
+                ("マウス・接続", name, params)
+            }
+            Self::Transparent => (behavior_name("Transparent"), behavior_name("Transparent").into(), pair("説明", "下のレイヤーの割り当てを使う")),
+            Self::NoKey => ("なし", "なし".into(), pair("説明", "何もしない")),
+            Self::Macro(slot) => ("マクロ", "マクロ（&rtm）".into(), pair("番号", &(slot + 1).to_string())),
             Self::Gesture(mode) => ("タッチジェスチャー", "タッチジェスチャーのオン・オフ（&tgs）".into(), pair("動作", gesture_mode_name(*mode))),
             Self::Custom { name, p1, p2, .. } => {
                 let both_keys = matches!((p1, p2), (BehaviorParam::Keycode(_), BehaviorParam::Keycode(_)));
@@ -848,7 +873,7 @@ impl Assignment {
                     .zip(labels)
                     .filter_map(|(p, label)| param_text(p, layers).map(|t| (label.to_string(), t)))
                     .collect();
-                ("ユーザー定義", name.clone(), params)
+                ("キーボード独自", behavior_name(name).to_string(), params)
             }
             Self::Unknown { id, p1, p2 } => (
                 "不明",
@@ -864,8 +889,20 @@ impl Assignment {
         let d = self.describe(layers);
         match self {
             Self::Key(u) => keys::key_name(*u),
-            Self::Transparent => "透過（下のレイヤーの割り当てを使う）".into(),
+            Self::Transparent => behavior_name("Transparent").into(),
             Self::NoKey => "なし（何もしない）".into(),
+            Self::Layer(action, id) => {
+                let layer = layer_name(layers, *id);
+                match action {
+                    LayerAction::Momentary => format!("押している間だけ {layer}"),
+                    LayerAction::Toggle => format!("{layer} の切り替え"),
+                    LayerAction::To => format!("{layer} へ移動"),
+                    LayerAction::Sticky => format!("次の1キーだけ {layer}"),
+                    LayerAction::Tap => format!("長押しで {layer}"),
+                }
+            }
+            Self::Special(b) => special_text(b).1,
+            Self::Macro(slot) => format!("マクロ {}", slot + 1),
             _ if d.params.is_empty() => d.behavior,
             _ => format!("{} — {}", d.behavior, d.params.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(" / ")),
         }
@@ -884,9 +921,37 @@ pub struct Snapshot {
     pub loaded_at: String,
 }
 
+/// Checks the keymap layers against the physical layout and returns how many bindings each layer has.
+/// Protocol 5 layers carry extra bindings after the physical keys (the gesture action slots), so a layer
+/// is valid when it has at least `physical_keys` bindings and every layer has the same count.
+pub fn validate_keymap(keymap: &Keymap, physical_keys: usize) -> Result<usize, String> {
+    let Some(first) = keymap.layers.first() else {
+        return Err("レイヤーがありません".to_string());
+    };
+    let count = first.bindings.len();
+    if count < physical_keys {
+        return Err(format!("レイヤーの割り当て数（{count}）が物理キー数（{physical_keys}）より少ないです"));
+    }
+    if let Some(layer) = keymap.layers.iter().find(|l| l.bindings.len() != count) {
+        return Err(format!("レイヤー「{}」の割り当て数（{}）が他のレイヤー（{count}）と一致しません", layer.name, layer.bindings.len()));
+    }
+    Ok(count)
+}
+
 impl Snapshot {
     pub fn layout(&self) -> &PhysicalLayout {
         &self.layouts.layouts[self.layouts.active_layout_index as usize]
+    }
+
+    /// Number of physical keys drawn on the board (42 on the Toucan).
+    pub fn physical_key_count(&self) -> usize {
+        self.layout().keys.len()
+    }
+
+    /// How many bindings each layer carries: the physical keys plus, on protocol 5 firmware, the
+    /// gesture action slots after them.
+    pub fn binding_count(&self) -> usize {
+        self.keymap.layers.first().map_or(0, |l| l.bindings.len())
     }
 
     pub fn layer_list(&self) -> LayerList {
@@ -1012,12 +1077,12 @@ impl Kind {
         (Kind::Key, "キー"),
         (Kind::Shortcut, "ショートカット"),
         (Kind::Layer, "レイヤー"),
-        (Kind::ModTap, "Mod-Tap"),
-        (Kind::Special, "特殊"),
-        (Kind::Transparency, "透過・なし"),
+        (Kind::ModTap, "長押し＋タップ"),
+        (Kind::Special, "マウス・接続"),
+        (Kind::Transparency, "なし・下と同じ"),
         (Kind::Macro, "マクロ"),
         (Kind::Gesture, "タッチ"),
-        (Kind::Custom, "ユーザー定義"),
+        (Kind::Custom, "キーボード独自"),
     ];
 
     pub fn available(self, catalog: &Catalog) -> bool {
@@ -1075,7 +1140,7 @@ pub fn special_items(catalog: &Catalog) -> Vec<SpecialItem> {
             match role {
                 BehaviorRole::StickyKey | BehaviorRole::KeyToggle => items.push(SpecialItem {
                     group,
-                    label: if role == BehaviorRole::StickyKey { "Sticky Key（次の1打まで押したままにする）".into() } else { "Key Toggle（押すたびに押下/解放を切替）".into() },
+                    label: if role == BehaviorRole::StickyKey { "次の1キーだけ修飾（次の1打まで押したままにする）".into() } else { "押しっぱなし切り替え（押すたびに押す／離す）".into() },
                     cap: "キー".into(),
                     special: if role == BehaviorRole::StickyKey { Special::StickyKey } else { Special::KeyToggle },
                     danger: false,
@@ -1365,7 +1430,7 @@ mod tests {
         assert_eq!(a, Assignment::ModTap(HidUsage::from(Keycode::LEFT_SHIFT), HidUsage::from(Keycode::A)));
         assert_eq!(a.cap(&layers()), Cap { main: "A".into(), sub: Some("⇧".into()), style: CapStyle::Normal, sub_is_layer: false });
         assert_eq!(a.to_binding(&catalog).unwrap(), binding);
-        assert_eq!(a.summary(&layers()), "Mod-Tap — 長押し Left Shift / タップ A");
+        assert_eq!(a.summary(&layers()), "長押し＋タップ — 長押し 左 Shift / タップ A");
 
         let mut draft = Draft::from_assignment(&a);
         assert_eq!(draft.kind, Kind::ModTap);
@@ -1430,7 +1495,7 @@ mod tests {
         assert!(Kind::Key.available(&catalog));
         assert!(special_items(&catalog).iter().all(|i| i.special != Special::Fixed(Behavior::Bootloader)));
         let err = Assignment::ModTap(HidUsage::from(Keycode::LEFT_SHIFT), HidUsage::from(Keycode::A)).to_binding(&catalog).unwrap_err();
-        assert!(err.contains("Mod-Tap"));
+        assert!(err.contains("長押し＋タップ"));
     }
 
     #[test]
@@ -1449,7 +1514,7 @@ mod tests {
         let a = decode(&catalog, &binding);
         let cap = a.cap(&layers());
         assert_eq!((cap.main.as_str(), cap.sub.as_deref()), ("A", Some("⌥")));
-        assert_eq!(a.summary(&layers()), "homerow_mods — 長押し Left Option / タップ A");
+        assert_eq!(a.summary(&layers()), "homerow_mods — 長押し 左 Option / タップ A");
         let draft = Draft::from_assignment(&a);
         assert_eq!(draft.kind, Kind::Custom);
         assert_eq!(draft.assignment(&catalog).unwrap().to_binding(&catalog).unwrap(), binding);
@@ -1630,20 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn the_undo_stack_keeps_distinct_snapshots_up_to_its_cap() {
-        let mut stack = Vec::new();
-        let a = vec![DraftEdit { layer_id: 0, position: 1, binding: kp(1) }];
-        push_snapshot(&mut stack, &[], 3);
-        push_snapshot(&mut stack, &[], 3);
-        assert_eq!(stack.len(), 1, "identical consecutive snapshots collapse");
-        push_snapshot(&mut stack, &a, 3);
-        push_snapshot(&mut stack, &[], 3);
-        push_snapshot(&mut stack, &a, 3);
-        assert_eq!(stack.len(), 3);
-        assert_eq!(stack[0], a);
-    }
-
-    #[test]
     fn drafts_stack_overwrite_and_cancel_without_any_connection() {
         let mut d = Drafts::default();
         let dev = |p1| Some(BehaviorBinding { behavior_id: 1, param1: p1, param2: 0 });
@@ -1785,14 +1836,14 @@ mod tests {
         let mt = Assignment::ModTap(HidUsage::from(Keycode::LEFT_SHIFT), HidUsage::from(Keycode::A));
         let t = key_tooltip(15, 42, "BASE", &mt, None, &layers);
         assert_eq!(t[0], "キー 16 · 左手・中段・4列目 · BASE");
-        assert_eq!(t[1], "Mod-Tap — 長押し Left Shift / タップ A");
+        assert_eq!(t[1], "長押し＋タップ — 長押し 左 Shift / タップ A");
         let key = Assignment::Key(HidUsage::from(Keycode::A));
         assert_eq!(key_tooltip(1, 42, "BASE", &key, None, &layers)[2], "A");
         let lt = Assignment::LayerTap(3, HidUsage::from(Keycode::BACKSPACE));
         assert!(key_tooltip(37, 42, "BASE", &lt, None, &layers)[1].contains("長押し NAV"));
-        assert_eq!(key_tooltip(0, 42, "BASE", &Assignment::Transparent, None, &layers)[1], "透過（下のレイヤーの割り当てを使う）");
+        assert_eq!(key_tooltip(0, 42, "BASE", &Assignment::Transparent, None, &layers)[1], "下のレイヤーと同じ");
         let draft = key_tooltip(0, 42, "BASE", &Assignment::Transparent, Some(&key), &layers);
-        assert!(draft[1].starts_with("下書き: A ← 現在: 透過"));
+        assert!(draft[1].starts_with("下書き: A ← 現在: 下のレイヤーと同じ"));
         let r = key_tooltip(38, 42, "BASE", &key, None, &layers);
         assert!(r[0].contains("左親指・内"));
     }
@@ -1814,5 +1865,86 @@ mod tests {
         assert_eq!(param_kind(&lt.metadata, 1), ParamKind::Keycode);
         let none = catalog.by_role(BehaviorRole::Transparent).unwrap();
         assert_eq!(param_kind(&none.metadata, 0), ParamKind::Unused);
+    }
+
+    #[test]
+    fn layers_carry_gesture_action_slots_after_the_physical_keys() {
+        let snap = demo::snapshot(false);
+        assert_eq!(snap.physical_key_count(), 42);
+        assert_eq!(snap.binding_count(), 75);
+        assert_eq!(validate_keymap(&snap.keymap, 42), Ok(75));
+        // Protocol 4 keymaps (42 bindings) are still valid.
+        let mut old = snap.keymap.clone();
+        for layer in &mut old.layers {
+            layer.bindings.truncate(42);
+        }
+        assert_eq!(validate_keymap(&old, 42), Ok(42));
+        // Fewer bindings than physical keys, or layers of different lengths, are refused.
+        let mut short = snap.keymap.clone();
+        short.layers[0].bindings.truncate(41);
+        assert!(validate_keymap(&short, 42).is_err());
+        let mut uneven = snap.keymap.clone();
+        uneven.layers[1].bindings.pop();
+        assert!(validate_keymap(&uneven, 42).is_err());
+        let mut empty = snap.keymap.clone();
+        empty.layers.clear();
+        assert!(validate_keymap(&empty, 42).is_err());
+        // The board still uses the 42 physical keys for names.
+        assert_eq!(position_description(41, snap.physical_key_count()).unwrap(), "右親指・外");
+    }
+
+    #[test]
+    fn gesture_bindings_use_the_draft_apply_and_undo_path_per_layer() {
+        let mut snap = demo::snapshot(false);
+        let layer_id = snap.keymap.layers[0].id;
+        let pos = 42 + 4; // the long-press action slot (ESCAPE in the demo keymap)
+        let old = snap.binding(0, pos).unwrap();
+        let new = key_binding(&snap.catalog, HidUsage::from(Keycode::Z)).unwrap();
+        let mut drafts = Drafts::default();
+        drafts.stage(layer_id, pos, new, Some(old));
+        assert_eq!(drafts.get(layer_id, pos), Some(new));
+        assert_eq!(drafts.len(), 1);
+        // The effective keymap lays the draft over the keyboard's value; the snapshot is untouched until apply.
+        assert_eq!(snap.effective_keymap(&drafts, true)[0][pos], new);
+        assert_eq!(snap.effective_keymap(&drafts, false)[0][pos], old);
+        assert_eq!(snap.binding(0, pos), Some(old));
+        // Apply: send_all writes the binding at the gesture position, then retire drops the draft.
+        let (sent, failed) = send_all(&drafts.items, |e| {
+            if snap.set_binding(e.layer_id, e.position, e.binding) { Ok(()) } else { Err("missing") }
+        });
+        assert!(failed.is_none());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(snap.binding(0, pos), Some(new));
+        drafts.retire(&sent);
+        assert!(drafts.is_empty());
+        // Swap works between two gesture action slots on the same layer.
+        let mut swap = Drafts::default();
+        let a = snap.binding(0, 42).unwrap();
+        let b = snap.binding(0, 45).unwrap();
+        assert_ne!(a, b);
+        assert!(swap.swap(layer_id, (42, a), (45, b)));
+        assert_eq!(swap.get(layer_id, 42), Some(b));
+        assert_eq!(swap.get(layer_id, 45), Some(a));
+        // Staging the device value again clears the draft.
+        drafts.stage(layer_id, pos, new, Some(new));
+        assert!(drafts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod behavior_name_tests {
+    use super::{behavior_name, Assignment};
+
+    #[test]
+    fn behavior_names_are_japanese_and_unknown_ones_are_kept() {
+        for role in [zmk_studio_api::BehaviorRole::KeyPress, zmk_studio_api::BehaviorRole::ToLayer, zmk_studio_api::BehaviorRole::StudioUnlock] {
+            assert_ne!(behavior_name(role.label()), role.label());
+        }
+        assert_eq!(behavior_name("homerow_mods"), "homerow_mods");
+        let layers = vec![(0, "BASE".to_string())];
+        assert_eq!(Assignment::Layer(super::LayerAction::To, 0).summary(&layers), "BASE へ移動");
+        let unlock = Assignment::Special(zmk_studio_api::Behavior::StudioUnlock);
+        assert_eq!(unlock.summary(&layers), "Studio ロック解除");
+        assert!(unlock.describe(&layers).params.is_empty());
     }
 }

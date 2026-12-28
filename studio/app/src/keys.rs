@@ -22,7 +22,7 @@ pub enum Category {
 
 impl Category {
     /// Filter chips in the order the design lists them (すべて is `None` in the UI).
-    pub const FILTERS: [(Category, &'static str); 9] = [
+    pub const FILTERS: [(Category, &'static str); 10] = [
         (Category::Letter, "文字"),
         (Category::Digit, "数字"),
         (Category::Symbol, "記号"),
@@ -32,6 +32,7 @@ impl Category {
         (Category::Media, "メディア・明るさ"),
         (Category::Japanese, "日本語入力"),
         (Category::Keypad, "テンキー"),
+        (Category::Other, "その他"),
     ];
 }
 
@@ -79,7 +80,7 @@ pub fn mods_glyphs(mask: u8) -> String {
     out
 }
 
-/// "Control + Right Shift" style names in ⌃⌥⇧⌘ order.
+/// "Control + 右 Shift" style names in ⌃⌥⇧⌘ order.
 pub fn mods_names(mask: u8) -> String {
     let mut names = Vec::new();
     for (bit, _, name) in MODIFIERS {
@@ -87,7 +88,7 @@ pub fn mods_names(mask: u8) -> String {
             names.push(name.to_string());
         }
         if mask & (bit << 4) != 0 {
-            names.push(format!("Right {name}"));
+            names.push(format!("右 {name}"));
         }
     }
     names.join(" + ")
@@ -100,9 +101,9 @@ fn modifier_key_name(id: u16) -> String {
         .find(|(bit, _, _)| *bit == 1 << ((id - 0xE0) % 4))
         .unwrap();
     if id >= 0xE4 {
-        format!("Right {name}")
+        format!("右 {name}")
     } else {
-        format!("Left {name}")
+        format!("左 {name}")
     }
 }
 
@@ -357,7 +358,7 @@ fn base_ja(usage: HidUsage) -> String {
     }
 }
 
-/// Full name for the inspector and tooltips: `Shift + Command + 4`, `Left Option`, `A`.
+/// Full name for the inspector and tooltips: `Shift + Command + 4`, `左 Option`, `A`.
 pub fn key_name(usage: HidUsage) -> String {
     if let Some((_, ja)) = shifted_symbol(usage) {
         return format!("{ja}（⇧{}）", base_cap(usage.base()));
@@ -370,6 +371,15 @@ pub fn key_name(usage: HidUsage) -> String {
         return mods_names(mods);
     }
     format!("{} + {}", mods_names(mods), base_ja(usage.base()))
+}
+
+/// The English name of a modifier key ("Left Command"), which search accepts beside the shown one.
+fn english_name(usage: HidUsage) -> String {
+    if usage.page() == HID_USAGE_KEYBOARD && (0xE0..=0xE7).contains(&usage.id()) {
+        modifier_key_name(usage.id()).replace('左', "Left").replace('右', "Right")
+    } else {
+        String::new()
+    }
 }
 
 fn category_of(usage: HidUsage) -> Category {
@@ -460,8 +470,9 @@ pub fn search(query: &str, category: Option<Category>) -> Vec<&'static KeyEntry>
     let exact = |entry: &KeyEntry| !needle.is_empty() && (Some(entry.usage) == alias || normalize(&entry.zmk) == needle || normalize(&entry.cap) == needle);
     let mut hits: Vec<_> = catalog()
         .iter()
-        .filter(|entry| category.is_none_or(|c| entry.category == c))
-        .filter(|entry| needle.is_empty() || exact(entry) || normalize(&entry.ja).contains(&needle) || normalize(&entry.zmk).contains(&needle))
+        // "すべて" leaves the rarely used rest to "その他"; a search still finds it.
+        .filter(|entry| category.map_or(!needle.is_empty() || entry.category != Category::Other, |c| entry.category == c))
+        .filter(|entry| needle.is_empty() || exact(entry) || normalize(&entry.ja).contains(&needle) || normalize(&entry.zmk).contains(&needle) || normalize(&english_name(entry.usage)).contains(&needle))
         .collect();
     // Exact name/alias hits first so ⏎ picks what was typed.
     hits.sort_by_key(|entry| !exact(entry));
@@ -512,8 +523,12 @@ mod tests {
     fn modifier_keys_and_names() {
         assert_eq!(key_cap(kc(Keycode::LEFT_ALT)), "⌥");
         assert_eq!(key_cap(kc(Keycode::RIGHT_COMMAND)), "右⌘");
-        assert_eq!(key_name(kc(Keycode::LEFT_ALT)), "Left Option");
-        assert_eq!(key_name(kc(Keycode::RIGHT_COMMAND)), "Right Command");
+        assert_eq!(key_name(kc(Keycode::LEFT_ALT)), "左 Option");
+        assert_eq!(key_name(kc(Keycode::RIGHT_COMMAND)), "右 Command");
+        // The English names still find them.
+        for (query, code) in [("Left Command", Keycode::LEFT_COMMAND), ("right shift", Keycode::RIGHT_SHIFT)] {
+            assert!(search(query, None).iter().any(|e| e.usage == kc(code)), "{query}");
+        }
         assert_eq!(mods_glyphs(to_right(0x0F)), "右⌃⌥⇧⌘");
     }
 
