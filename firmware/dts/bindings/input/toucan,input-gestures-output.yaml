@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+description: |
+  Output device of the scroll, pinch and swipe events of a toucan,input-gestures node (its
+  output-device). A zmk,input-listener that uses this node as its `device` turns them into
+  HID scroll and key presses, away from the cursor chain.
+
+compatible: "toucan,input-gestures-output"

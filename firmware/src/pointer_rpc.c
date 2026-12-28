@@ -36,7 +36,7 @@ static const struct device *const scroll_scale =
     X(ramp_width, 1, 100)                                                                         \
     X(smoothing, 1, 16)
 #define XY_FIELDS(X) X(xy_mul, 1, 8) X(xy_div, 1, 8)
-#define SCROLL_FIELDS(X) X(scroll_mul, 1, 4) X(scroll_div, 1, 16)
+#define SCROLL_FIELDS(X) X(scroll_mul, 1, 4) X(scroll_div, 1, 100)
 #define Y_BOOST_STEP 10
 #define POINTER_RECORD_VERSION 2
 #define POINTER_RECORD_V1_SIZE 22

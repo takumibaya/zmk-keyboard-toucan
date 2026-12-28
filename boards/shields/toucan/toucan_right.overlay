@@ -1,9 +1,7 @@
 #include "toucan.dtsi"
-#include <input/processors.dtsi>
-#include <dt-bindings/zmk/input_transform.h>
-#include <dt-bindings/toucan/touch_gestures.h>
 
-&xiao_i2c {
+// Shares the trackpad's I2C pins.
+&xiao_spi {
     status = "disabled";
 };
 
@@ -30,56 +28,51 @@
 };
 
 &pinctrl {
-    spi0_default: spi0_default {
+    i2c0_default: i2c0_default {
         group1 {
-            psels = <NRF_PSEL(SPIM_SCK, 1, 13)>,
-                <NRF_PSEL(SPIM_MOSI, 1, 15)>,
-                <NRF_PSEL(SPIM_MISO, 1, 14)>;
+            psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+                    <NRF_PSEL(TWIM_SCL, 1, 15)>;
+            bias-pull-up;
         };
     };
 
-     spi0_sleep: spi0_sleep {
+    i2c0_sleep: i2c0_sleep {
         group1 {
-            psels = <NRF_PSEL(SPIM_SCK, 1, 13)>,
-                    <NRF_PSEL(SPIM_MOSI, 1, 15)>,
-                    <NRF_PSEL(SPIM_MISO, 1, 14)>;
+            psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+                    <NRF_PSEL(TWIM_SCL, 1, 15)>;
             low-power-enable;
-            bias-pull-down; // minimize power leakage during sleep
         };
     };
-
 };
 
-&spi0 {
-   compatible = "nordic,nrf-spim";
-   status = "okay";
-   pinctrl-0 = <&spi0_default>;
-   pinctrl-1 = <&spi0_sleep>;
-   pinctrl-names = "default", "sleep";
-   cs-gpios = <&gpio0 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;  // pull-up to ensure CS is !asserted when asleep
-   glidepoint:  glidepoint@0 {
-        compatible = "cirque,pinnacle";
-        reg = <0>;
-        spi-max-frequency = <1000000>;
-        status = "okay";
-        dr-gpios = <&gpio0 2 (GPIO_ACTIVE_HIGH)>;
-        sensitivity = "3x";
-        abs-rel-divisor = <1>;
-        x-invert;
-        y-invert;
-        // Rim scroll on the left: after a touching sample's unchanged REL frame, send its
-        // 0..1024 position once: always for the first sample of a contact, otherwise at most
-        // every 20 ms and only when it moved (a resting finger adds no split traffic).
-        aux-abs-code = <TOUCAN_AUX_ABS_CODE>;
-        aux-abs-interval-ms = <20>;
-        aux-abs-on-change;
-        // sleep;
+&i2c0 {
+    status = "okay";
+    clock-frequency = <I2C_BITRATE_FAST>;
+    pinctrl-0 = <&i2c0_default>;
+    pinctrl-1 = <&i2c0_sleep>;
+    pinctrl-names = "default", "sleep";
+
+    tps43: trackpad@74 {
+        compatible = "azoteq,tps43";
+        reg = <0x74>;
+        rst-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
+        rdy-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+        enable-power-management;
+
+        // Orientation and filter as in beekeeb's Toucan2 firmware.
+        switch-xy;
+        filter-settings = <0x0B>;
+        sensitivity = <100>;
+
+        // Every finger's position: the left half judges all gestures itself (tcn_gestures), so
+        // the trackpad runs with none of its own gestures enabled.
+        finger-positions;
+
+        // report-rate-lp2 stays at the trackpad's default; beekeeb's 640 ms saves about 0.12 mA
+        // but the first touch after a pause then responds up to 0.6 s late.
     };
 };
 
-&glidepoint_split {
-    device = <&glidepoint>;
-
-    // Optional
-    // input-processors = <&zip_xy_transform (INPUT_TRANSFORM_XY_SWAP | INPUT_TRANSFORM_X_INVERT | INPUT_TRANSFORM_Y_INVERT)>;
+&trackpad_split {
+    device = <&tps43>;
 };

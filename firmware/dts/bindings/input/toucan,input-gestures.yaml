@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
 
 description: |
-  Touch gestures between a trackpad input device and the zmk,input-listener that uses
-  this node as its `device` (see firmware/src/touch_gestures.c). Events go through
-  unchanged while the gestures are off. tap/rim and the tap-*/rim-* values are the
-  defaults that Studio's restore_defaults returns to.
+  Touch gestures between the multi-touch trackpad of the other half and the trackpad listener.
+  The listener uses this node as its `device`; events of `device` go through this node. Touch
+  state and cursor movement pass unchanged. Gesture actions are bindings of the keymap at the
+  positions after the keys (see enum tcn_gesture_slot in include/toucan/touch_gestures.h), one
+  set per layer, so the keymap editor handles them. Scroll and gesture output events go to
+  `output-device`. The gesture parameters and their defaults live in include/toucan/touch_gestures.h
+  (TCN_GESTURE_NUMBERS / TCN_GESTURE_FLAGS) and are changed through Studio.
 
 compatible: "toucan,input-gestures"
 
@@ -13,61 +16,19 @@ properties:
     type: phandle
     required: true
     description: Source input device, e.g. the zmk,input-split proxy of the trackpad half
-  bindings:
-    type: phandle-array
-    required: true
-    description: Behavior pressed and released for a tap, e.g. <&mkp LCLK>
-  aux-code:
-    type: int
-    default: 0
-    description: EV_ABS code of the source's aux position (x | y << 11, 0..1024); 0 = none
-  wheel-device:
+  output-device:
     type: phandle
-    description: |
-      toucan,input-gestures-wheel node whose zmk,input-listener (without processors) gets the
-      rim scroll's REL_WHEEL events. Rim scroll is built only with this and aux-code.
-  aux-timeout-ms:
-    type: int
-    default: 100
-    description: |
-      A scrolling rim touch whose finger keeps moving without a new aux sample for this long
-      goes back to cursor (the right skips unchanged positions, so a resting finger is fine)
+    required: true
+    description: toucan,input-gestures-output node that carries scroll and drag events
   click-ms:
     type: int
     default: 30
-    description: Time between the press and the release of the tap binding
-  contact-timeout-ms:
+    description: Time between the press and the release of a tap action
+  width:
     type: int
-    default: 250
-    description: |
-      A gesturing touch without any source event for this long fails open: it stops
-      gesturing and a forwarded BTN_TOUCH press is released once.
-  tap:
-    type: boolean
-    description: Tap-to-click on by default
-  tap-ms:
+    default: 2048
+    description: Trackpad width in raw sensor counts (the pad size the gesture zones are relative to)
+  height:
     type: int
-    default: 170
-    description: Longest BTN_TOUCH press-to-release that clicks
-  tap-move:
-    type: int
-    default: 44
-    description: Peak Manhattan displacement from touch-down in raw sensor counts; also gates rim detection
-  rim:
-    type: boolean
-    description: Rim scroll on by default
-  rim-width:
-    type: int
-    default: 15
-    description: Outer band required once movement exceeds tap-move, % of the calibrated ellipse radius
-  rim-start-deg:
-    type: int
-    default: 35
-    description: Net rotation before scrolling, subject to a 35-degree minimum for arc verification
-  rim-steps:
-    type: int
-    default: 4
-    description: Wheel steps per 90 degrees
-  rim-reverse:
-    type: boolean
-    description: Clockwise scrolls up (default down)
+    default: 1792
+    description: Trackpad height in raw sensor counts (the pad size the gesture zones are relative to)

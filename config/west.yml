@@ -8,6 +8,8 @@ manifest:
       url-base: https://github.com/takumibaya
     - name: caksoylar
       url-base: https://github.com/caksoylar
+    - name: beekeeb
+      url-base: https://github.com/beekeeb
   projects:
     - name: zmk
       # 公式 v0.3 + cormoran の custom RPC (studio tag 100) + RPC 通信修正2件
@@ -16,19 +18,14 @@ manifest:
       remote: takumibaya
       revision: 5419eb5cb6ee77790e91f4470f00f68a2d119c2d
       import: app/west.yml
-    - name: cirque-input-module
-      url: https://github.com/takumibaya/cirque-input-module
-      # toucan/aux-abs = fix/interrupt-deadlock-recovery (dbba66c) + 任意の補助絶対座標
-      # (aux-abs-code / -interval-ms / -on-change)。右 overlay で有効化し、左の外周スクロールが使う。
-      revision: ae8087c1bc27aa7ebe5078204aaa39475bcac01a
+    - name: zmk_driver_azoteq
+      # Toucan2 のタッチパッド（Azoteq TPS43）。公式 main c329f30 + 指ごとの位置を
+      # 送る設定 (toucan/finger-positions)。
+      remote: takumibaya
+      revision: ff56f72213d8f012ed1f9091a46080b5d960cec1
     - name: zmk-rgbled-widget
       remote: caksoylar
       revision: e6b467792a1dabef8cfa5c9fd26bfefc9c16662b # main@2026-07-09。再現性のため固定
-    - name: zmk-input-gestures
-      url: https://github.com/takumibaya/zmk-input-gestures
-      # fix/gesture-suppression-selfheal: suppression-latch 自己回復 + NULL raw_event_1 ガード
-      # （トラックパッド突然死＋APL固定の対策。安定確認後に main へ取り込み可）
-      revision: fix/gesture-suppression-selfheal
     - name: zmk-pointing-acceleration-alpha
       # nuovotaka v0.3.1 + runtime parameters and SMOOTH (toucan/runtime-config)
       remote: takumibaya

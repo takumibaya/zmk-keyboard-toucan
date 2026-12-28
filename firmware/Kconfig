@@ -73,8 +73,8 @@ config TOUCAN_STUDIO_GESTURE
     depends on TOUCAN_TOUCH_GESTURES && TOUCAN_BEHAVIOR_GESTURE_SWITCH
     depends on SETTINGS && ZMK_BEHAVIOR_LOCAL_IDS
     help
-      Tap-to-click (and rim scroll) parameters with save / discard /
-      restore. The &tgs key changes the same on/off flags.
+      Tap, two-finger tap, scroll, pinch and swipe settings with save /
+      discard / restore. The &tgs key changes the same tap flags.
 
 endif # TOUCAN_STUDIO
 
@@ -103,19 +103,6 @@ config TOUCAN_TOUCH_GESTURES
     help
       Needed whenever an input listener uses the gestures node as its
       device (also without Studio), so it does not depend on TOUCAN_STUDIO.
-
-config TOUCAN_TOUCH_GESTURES_LOG_RIM
-    bool "Log rim scroll decisions and contact summaries"
-    depends on TOUCAN_TOUCH_GESTURES
-    help
-      Emits INFO logs for rim decisions and one summary per aux contact.
-
-config TOUCAN_TOUCH_GESTURES_DIAG_NOCHAIN
-    bool "Remove the gesture input callback for latency diagnosis"
-    depends on TOUCAN_TOUCH_GESTURES
-    help
-      Leaves the gesture devices and settings available, but removes source
-      input processing. The cursor listener must use the split device directly.
 
 config TOUCAN_TOUCH_GESTURES_INIT_PRIORITY
     int "Touch gestures device init priority"

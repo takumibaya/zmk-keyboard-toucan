@@ -20,6 +20,6 @@
         codes = <INPUT_REL_WHEEL INPUT_REL_HWHEEL>;
         track-remainders;
         default-mul = <1>;
-        default-div = <7>;
+        default-div = <20>;
     };
 };

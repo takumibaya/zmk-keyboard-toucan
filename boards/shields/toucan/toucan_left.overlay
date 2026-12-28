@@ -1,8 +1,9 @@
 #define TOUCAN_POINTER_SMOOTH
 #include "toucan.dtsi"
 #include <behaviors/toucan_runtime_macro.dtsi>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/keys.h>
 #include <dt-bindings/zmk/mouse.h>
-#include <dt-bindings/toucan/touch_gestures.h>
 
 &pinctrl {
     spi0_default: spi0_default {
@@ -48,29 +49,27 @@ nice_view_spi: &spi0 {
 };
 
 / {
-    // Tap-to-click and rim scroll between the right half's trackpad and the listener (both off
-    // by default; Studio or the &tgs key, SET + G, turn them on and off). Forwards everything
-    // else unchanged.
+    // Between the right half's trackpad and the listener. Gesture actions are keymap bindings at
+    // the positions after the keys; scroll and three-finger drag go to tcn_gesture_output, away
+    // from the cursor chain. The defaults and ranges are in include/toucan/touch_gestures.h.
     tcn_gestures: tcn_gestures {
         compatible = "toucan,input-gestures";
-        device = <&glidepoint_split>;
-        bindings = <&mkp LCLK>;
-        aux-code = <TOUCAN_AUX_ABS_CODE>;
-        wheel-device = <&tcn_gesture_wheel>;
+        device = <&trackpad_split>;
+        output-device = <&tcn_gesture_output>;
     };
 
-    // Rim scroll output: REL_WHEEL to HID without the cursor processors (accel would scale it).
-    tcn_gesture_wheel: tcn_gesture_wheel {
-        compatible = "toucan,input-gestures-wheel";
+    tcn_gesture_output: tcn_gesture_output {
+        compatible = "toucan,input-gestures-output";
     };
 
-    tcn_gesture_wheel_listener {
+    tcn_gesture_output_listener {
         compatible = "zmk,input-listener";
-        device = <&tcn_gesture_wheel>;
+        device = <&tcn_gesture_output>;
+        input-processors = <&tcn_scroll_scale>;
     };
 };
 
-&glidepoint_listener {
+&trackpad_listener {
     status = "okay";
     device = <&tcn_gestures>;
 };

@@ -20,7 +20,7 @@
 #include <zephyr/sys/util.h>
 #include <toucan/studio.pb.h>
 
-#define TOUCAN_STUDIO_PROTOCOL_VERSION 3
+#define TOUCAN_STUDIO_PROTOCOL_VERSION 5
 
 /* Settings subtrees (Zephyr settings) owned by the features (touch gestures: toucan/touch_gestures.h). */
 #define TOUCAN_SETTINGS_COMBO "tcn/cmb"   /* tcn/cmb/<slot> */

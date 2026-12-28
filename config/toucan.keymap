@@ -16,6 +16,46 @@
 #define APL_FAST    8
 #define CTRL_FAST   9
 
+// Touch gesture actions: the 33 keymap positions after the keys, in the order of enum
+// tcn_gesture_slot (firmware/include/toucan/touch_gestures.h). Every layer appends all 33.
+#define G_TAP1              &mkp LCLK
+#define G_TAP2              &mkp RCLK
+#define G_TAP3              &mkp MCLK
+#define G_DOUBLE_TAP2       &kp LG(EQUAL)
+#define G_LONG_PRESS        &mkp RCLK
+#define G_SWIPE_LEFT        &kp LC(RIGHT)
+#define G_SWIPE_UP          &kp LC(UP)
+#define G_SWIPE_DOWN        &kp LC(DOWN)
+#define G_SWIPE_RIGHT       &kp LC(LEFT)
+#define G_PINCH_IN          &kp LG(MINUS)
+#define G_PINCH_OUT         &kp LG(EQUAL)
+#define G_ROTATE_CW         &kp C_VOL_UP
+#define G_ROTATE_CCW        &kp C_VOL_DN
+#define G_CORNER_TAP_TL     &kp LG(LBKT)
+#define G_CORNER_TAP_TR     &kp LG(RBKT)
+#define G_CORNER_TAP_BL     &kp LG(C)
+#define G_CORNER_TAP_BR     &kp LG(V)
+#define G_CORNER_SWIPE_TL   &none
+#define G_CORNER_SWIPE_TR   &none
+#define G_CORNER_SWIPE_BL   &none
+#define G_CORNER_SWIPE_BR   &none
+#define G_EDGE_TOP_LEFT     &kp LC(LS(TAB))
+#define G_EDGE_TOP_RIGHT    &kp LC(TAB)
+#define G_EDGE_BOTTOM_LEFT  &kp LG(LBKT)
+#define G_EDGE_BOTTOM_RIGHT &kp LG(RBKT)
+#define G_EDGE_LEFT_UP      &kp C_BRI_UP
+#define G_EDGE_LEFT_DOWN    &kp C_BRI_DN
+#define G_EDGE_RIGHT_UP     &kp C_VOL_UP
+#define G_EDGE_RIGHT_DOWN   &kp C_VOL_DN
+#define G_TIPTAP_LEFT       &kp LC(LS(TAB))
+#define G_TIPTAP_RIGHT      &kp LC(TAB)
+#define G_FLICK_LEFT        &kp LG(RBKT)
+#define G_FLICK_RIGHT       &kp LG(LBKT)
+
+// The 33 gesture bindings of BASE, and the transparent ones for every other layer.
+#define GESTURE_BASE G_TAP1 G_TAP2 G_TAP3 G_DOUBLE_TAP2 G_LONG_PRESS G_SWIPE_LEFT G_SWIPE_UP G_SWIPE_DOWN G_SWIPE_RIGHT G_PINCH_IN G_PINCH_OUT G_ROTATE_CW G_ROTATE_CCW G_CORNER_TAP_TL G_CORNER_TAP_TR G_CORNER_TAP_BL G_CORNER_TAP_BR G_CORNER_SWIPE_TL G_CORNER_SWIPE_TR G_CORNER_SWIPE_BL G_CORNER_SWIPE_BR G_EDGE_TOP_LEFT G_EDGE_TOP_RIGHT G_EDGE_BOTTOM_LEFT G_EDGE_BOTTOM_RIGHT G_EDGE_LEFT_UP G_EDGE_LEFT_DOWN G_EDGE_RIGHT_UP G_EDGE_RIGHT_DOWN G_TIPTAP_LEFT G_TIPTAP_RIGHT G_FLICK_LEFT G_FLICK_RIGHT
+#define GESTURE_TRANS &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans &trans
+
 // quick-tap-ms: 二度押し時にタップキーが連続入力される設定
 
 &lt { quick-tap-ms = <200>; };
@@ -138,6 +178,7 @@
             display-name = "BASE";
             bindings = <
 &trans  &kp Q  &kp L  &kp U  &kp COMMA  &kp PERIOD  &kp F  &kp W  &kp R  &kp Y  &kp P  &trans  &mo SET  &kp E  &hm LCTRL I  &hm LEFT_ALT A  &hm LEFT_SHIFT O  &hm LEFT_GUI MINUS  &hm LEFT_GUI K  &hm RSHIFT T  &hm RIGHT_ALT N  &hm RCTRL S  &kp H  &mo SET  &trans  &kp Z  &kp X  &kp C  &kp V  &kp SEMICOLON  &kp G  &kp D  &kp M  &kp J  &kp B  &trans  &td_ctrl  &lt NAV BACKSPACE  &hm LEFT_COMMAND SPACE  &hm RIGHT_COMMAND ENTER  &lt NUM TAB  &td_ctrl
+GESTURE_BASE
             >;
 
             label = "BASE";
@@ -147,6 +188,7 @@
             display-name = "QWRT";
             bindings = <
 &kp TAB  &kp Q  &kp W  &kp E  &kp R  &kp T  &kp Y  &kp U  &kp I  &kp O  &kp P  &kp BSPC  &kp LCTRL  &kp A  &hm LCTRL S  &hm LALT D  &hm LSHIFT F  &hm LEFT_GUI G  &hm RIGHT_GUI H  &hm RSHIFT J  &hm RALT K  &hm RCTRL L  &kp SEMI  &kp SQT  &kp LSHFT  &kp Z  &kp X  &kp C  &kp V  &kp B  &kp N  &kp M  &kp COMMA  &kp DOT  &kp FSLH  &kp ESC  &td_ctrl  &lt NAV BACKSPACE  &hm LEFT_COMMAND SPACE  &hm RIGHT_COMMAND ENTER  &lt NUM TAB  &td_ctrl
+GESTURE_TRANS
             >;
 
             label = "QWRT";
@@ -156,6 +198,7 @@
             display-name = "NUM";
             bindings = <
 &trans  &trans  &kp LESS_THAN  &kp EQUAL  &kp GREATER_THAN  &kp CARET  &kp COMMA  &kp NUMBER_1  &kp NUMBER_2  &kp NUMBER_3  &trans  &kp ESCAPE  &trans  &kp SLASH  &hm RCTRL ASTERISK  &hm RALT MINUS  &hm RSHIFT PLUS  &hm RIGHT_GUI PIPE  &hm LEFT_GUI TILDE  &hm LCTRL NUMBER_4  &hm LALT NUMBER_5  &hm LSHIFT NUMBER_6  &kp NUMBER_0  &trans  &trans  &kp SEMICOLON  &kp COLON  &kp QUESTION  &kp EXCLAMATION  &kp UNDERSCORE  &kp BACKSLASH  &kp NUMBER_7  &kp NUMBER_8  &kp NUMBER_9  &kp DOLLAR  &trans  &trans  &lt ADJ DELETE  &trans  &trans  &trans  &none
+GESTURE_TRANS
             >;
 
             label = "NUM";
@@ -165,6 +208,7 @@
             display-name = "NAV";
             bindings = <
 &kp HOME  &kp PG_UP  &kp CAPS  &kp UP_ARROW  &kp ESCAPE  &kp LG(EQUAL)  &kp AT_SIGN  &kp LEFT_BRACKET  &kp GRAVE  &kp RIGHT_BRACKET  &none  &kp TAB  &kp END  &kp PAGE_DOWN  &kp LEFT_ARROW  &kp DOWN  &kp RIGHT  &hm RIGHT_GUI LG(MINUS)  &hm LEFT_GUI AMPERSAND  &hm LCTRL LEFT_PARENTHESIS  &hm LEFT_ALT SQT  &hm LSHIFT RIGHT_PARENTHESIS  &kp HASH  &kp LCTRL  &none  &none  &none  &kp GLOBE  &kp PLUS  &kp UNDER  &kp PERCENT  &kp LEFT_BRACE  &kp DOUBLE_QUOTES  &kp RIGHT_BRACE  &kp INT_YEN  &kp LSHFT  &none  &trans  &trans  &trans  &lt ADJ TAB  &trans
+GESTURE_TRANS
             >;
 
             label = "NAV";
@@ -175,6 +219,7 @@
             label = "APL";
             bindings = <
 &trans  &trans  &kp LG(LEFT_BRACKET)  &kp LEFT_GUI  &kp LG(RIGHT_BRACKET)  &msc MOVE_Y(20)  &msc MOVE_Y(20)  &kp LG(LEFT_BRACKET)  &kp LG(RIGHT_BRACKET)  &none  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(-20)  &mkp MCLK  &none  &none  &trans  &trans  &trans  &trans  &msc MOVE_X(-5)  &mkp MCLK  &msc MOVE_X(5)  &msc MOVE_Y(-20)  &msc MOVE_X(-5)  &msc MOVE_X(5)  &none  &none  &trans  &trans  &none  &mkp RCLK  &mkp LCLK  &mkp LCLK  &mkp RCLK  &none
+GESTURE_TRANS
             >;
         };
 
@@ -182,6 +227,7 @@
             display-name = "CTRL";
             bindings = <
 &trans  &trans  &kp LG(LEFT_BRACKET)  &kp LEFT_GUI  &kp LG(RIGHT_BRACKET)  &msc MOVE_Y(20)  &msc MOVE_Y(20)  &kp LG(LEFT_BRACKET)  &mmv MOVE_Y(-1200)  &kp LG(RIGHT_BRACKET)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(-20)  &msc MOVE_Y(-20)  &mmv MOVE_X(-1200)  &mmv MOVE_Y(1200)  &mmv MOVE_X(1200)  &trans  &trans  &trans  &trans  &msc MOVE_X(-15)  &kp LEFT_GUI  &msc MOVE_X(15)  &mkp MCLK  &mkp LCLK  &msc MOVE_X(-15)  &mkp MCLK  &msc MOVE_X(15)  &trans  &trans  &td_ctrl  &mkp RCLK  &mkp LCLK  &mkp LCLK  &mkp RCLK  &td_ctrl
+GESTURE_TRANS
             >;
 
             label = "CTRL";
@@ -192,6 +238,7 @@
             label = "ADJ";
             bindings = <
 &kp LC(UP_ARROW)  &kp LA(LC(R))  &kp LA(LC(Q))  &kp LA(LC(W))  &kp LC(LA(E))  &kp LA(LC(LEFT_ARROW))  &trans  &kp F1  &kp F2  &kp F3  &kp F10  &kp C_BRI_UP  &kp LC(DOWN_ARROW)  &kp LA(LC(F))  &kp LA(LC(A))  &kp LA(LC(S))  &kp LA(LC(D))  &kp LC(LA(RIGHT))  &trans  &kp F4  &kp F5  &kp F6  &kp F11  &kp C_BRI_DN  &trans  &none  &kp LA(LC(Z))  &kp LA(LC(X))  &kp LC(LA(C))  &kp LA(LC(V))  &trans  &kp F7  &kp F8  &kp F9  &kp F12  &trans  &none  &kp LC(LA(C))  &none  &none  &trans  &trans
+GESTURE_TRANS
             >;
         };
 
@@ -199,6 +246,7 @@
             display-name = "SET";
             bindings = <
 &bt BT_CLR  &bt BT_CLR_ALL  &none  &none  &none  &bootloader  &bootloader  &none  &none  &none  &bt BT_PRV  &bt BT_NXT  &none  &bootloader  &kp LCTRL  &kp LEFT_ALT  &kp LEFT_SHIFT  &kp LEFT_GUI  &kp PRINTSCREEN  &kp LG(LS(NUMBER_2))  &kp LG(LS(NUMBER_3))  &kp LG(LS(NUMBER_4))  &bootloader  &none  &none  &none  &none  &none  &none  &none  &tgs TGS_TOG  &kp C_BRI_DN  &kp C_BRI_DN  &none  &none  &none  &bootloader  &kp C_BRI_DEC  &kp C_BRI_UP  &kp C_VOLUME_DOWN  &kp C_VOLUME_UP  &kp K_MUTE
+GESTURE_TRANS
             >;
 
             label = "SET";
@@ -209,6 +257,7 @@
             label = "APLF";
             bindings = <
 &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(80)  &msc MOVE_Y(80)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(-80)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_X(-112)  &trans  &msc MOVE_X(112)  &msc MOVE_Y(-80)  &msc MOVE_X(-112)  &msc MOVE_X(112)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans
+GESTURE_TRANS
             >;
         };
 
@@ -217,6 +266,7 @@
             label = "CTLF";
             bindings = <
 &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(80)  &msc MOVE_Y(80)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_Y(-80)  &msc MOVE_Y(-80)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &msc MOVE_X(-112)  &trans  &msc MOVE_X(112)  &trans  &trans  &msc MOVE_X(-112)  &trans  &msc MOVE_X(112)  &trans  &trans  &trans  &trans  &trans  &trans  &trans  &trans
+GESTURE_TRANS
             >;
         };
     };

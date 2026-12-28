@@ -68,5 +68,31 @@ toucan.studio.PointerInfo.y_boost_step            int_size:IS_16
 toucan.studio.PointerCurveInfo.curves            int_size:IS_8
 toucan.studio.Pointer.activity                    int_size:IS_8
 
-# TouchGestureParams stays uint32 so any out-of-range value decodes and gets OUT_OF_RANGE.
+# TouchGestureParams and TouchGestureInfo: every integer is bounded by the width its range needs.
+# A value wider than the field fails to decode (INVALID); a value that decodes but is outside the
+# advertised range is rejected with OUT_OF_RANGE.
+toucan.studio.TouchGestureParams.tap_ms          int_size:IS_16
+toucan.studio.TouchGestureParams.tap_move        int_size:IS_8
+toucan.studio.TouchGestureParams.rim_width       int_size:IS_8
+toucan.studio.TouchGestureParams.rim_start_deg   int_size:IS_8
+toucan.studio.TouchGestureParams.rim_steps       int_size:IS_8
+toucan.studio.TouchGestureParams.drag_ms         int_size:IS_16
+toucan.studio.TouchGestureParams.swipe_move      int_size:IS_16
+toucan.studio.TouchGestureParams.zoom_step       int_size:IS_16
+toucan.studio.TouchGestureParams.extra           int_size:IS_16
+toucan.studio.TouchGestureParams.rotate_step     int_size:IS_8
+toucan.studio.TouchGestureParams.long_press_ms   int_size:IS_16
+toucan.studio.TouchGestureParams.corner_size     int_size:IS_8
+toucan.studio.TouchGestureParams.edge_width      int_size:IS_8
+toucan.studio.TouchGestureParams.edge_step       int_size:IS_8
+toucan.studio.TouchGestureParams.guard_ms        int_size:IS_16
+toucan.studio.TouchGestureParams.slow_percent    int_size:IS_8
+toucan.studio.TouchGestureParams.cursor_inertia  int_size:IS_8
+toucan.studio.TouchGestureParams.scroll_inertia  int_size:IS_8
+toucan.studio.TouchGestureParams.flick_ms        int_size:IS_8
+toucan.studio.TouchGestureParams.right_margin    int_size:IS_8
+
 toucan.studio.TouchGestureInfo.switch_behavior_id int_size:IS_16
+toucan.studio.TouchGestureInfo.first_position     int_size:IS_8
+toucan.studio.TouchGestureInfo.slots               int_size:IS_8
+toucan.studio.TouchGestureInfo.extra               int_size:IS_16

@@ -17,6 +17,7 @@
 #include <zmk/matrix.h>
 
 #include <toucan/studio_rpc.h>
+#include <toucan/touch_gestures.h>
 
 LOG_MODULE_DECLARE(toucan_studio, CONFIG_ZMK_LOG_LEVEL);
 
@@ -28,8 +29,11 @@ LOG_MODULE_DECLARE(toucan_studio, CONFIG_ZMK_LOG_LEVEL);
 #define ERROR(name) toucan_studio_ErrorCode_ERROR_CODE_##name
 #define FLAG(name) toucan_studio_ComboFlag_COMBO_FLAG_##name
 
+/* Only the keys may be in a combo; the gesture action positions after them may not. */
+#define KEY_POSITIONS TCN_GESTURE_FIRST_POSITION
+
 BUILD_ASSERT(ZMK_COMBOS_LEN <= UINT8_MAX);
-BUILD_ASSERT(ZMK_KEYMAP_LEN <= UINT8_MAX);
+BUILD_ASSERT(KEY_POSITIONS <= UINT8_MAX);
 BUILD_ASSERT(ZMK_KEYMAP_LAYERS_LEN <= 16);
 BUILD_ASSERT(MAX_KEYS <= ARRAY_SIZE(((toucan_studio_Combo *)0)->positions));
 
@@ -114,7 +118,7 @@ static toucan_studio_Error validate(struct zmk_combo_config *cfg, bool has_bindi
         return (toucan_studio_Error){ERROR(OUT_OF_RANGE), toucan_studio_Combo_positions_tag, 0};
     }
     for (size_t i = 0; i < cfg->key_position_len; i++) {
-        if (cfg->key_positions[i] >= ZMK_KEYMAP_LEN) {
+        if (cfg->key_positions[i] >= KEY_POSITIONS) {
             return (toucan_studio_Error){ERROR(OUT_OF_RANGE), toucan_studio_Combo_positions_tag, i};
         }
         for (size_t j = 0; j < i; j++) {
@@ -188,7 +192,7 @@ void tcn_combo_info(toucan_studio_ComboInfo *info) {
     *info = (toucan_studio_ComboInfo){
         .slots = zmk_combo_slot_count(),
         .max_keys = MAX_KEYS,
-        .key_positions = ZMK_KEYMAP_LEN,
+        .key_positions = KEY_POSITIONS,
         .page_size = PAGE_SIZE,
         .layers = ZMK_KEYMAP_LAYERS_LEN,
         .has_timeout_ms = true,

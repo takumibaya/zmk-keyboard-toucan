@@ -1,39 +1,30 @@
 /*
- * Touch gestures of the left half: tap-to-click and rim scroll on the right half's trackpad.
+ * Touch gestures of the left half for the right half's multi-touch trackpad (TPS43).
  *
  * The trackpad listener uses this node (toucan,input-gestures) as its `device`. Every event of
- * the source device (the right half's split proxy) is handled here on the input thread and
- * handed synchronously to the listeners of this node, without a second trip through the input
- * queue. While the gestures are off (the default) every event goes through unchanged. The
- * right half's aux coordinates (aux-code) are always consumed here.
+ * the source device (the right half's split proxy) is handled here on the input thread. Touch
+ * state and cursor movement go to the listeners of this node, scroll and the button of a
+ * three-finger drag to those of output-device, away from the cursor processors. Every other
+ * gesture presses a keymap position after the keys (enum tcn_gesture_slot).
  *
- * Tap: a touch that lasts at most tap_ms (BTN_TOUCH press to release on the left's clock) and
- * stays within tap_move (peak |x - x_down| + |y - y_down| before acceleration) invokes the binding:
- * press, click-ms, release, on the system work queue. The cursor moves normally meanwhile. A
- * trackpad button edge, a malformed aux event, a confirmed rim scroll, or a parameter change
- * (Studio or the &tgs key) during the touch cancels the click.
+ * The trackpad judges nothing. It reports BTN_TOUCH, the position of every finger (one
+ * INPUT_EV_MSC event each, the last one with sync) and, for a single finger, REL_X / REL_Y.
+ * Its relative movement is undefined for several fingers.
+ *
+ * A touch lasts from the first finger down to the last one up. It starts as MODE_CURSOR (or
+ * MODE_ZONE in a corner or at an edge) and changes with the number and movement of the fingers.
+ * A gesture of several fingers stays until the touch ends, so lifting them one by one or two
+ * fingers merging for a moment does nothing else.
+ *
+ * Tap-drag (`drag`): the button of a tap stays down for drag_ms. A touch that starts meanwhile
+ * keeps it down: released as a tap it makes a double click, otherwise it drags until the finger
+ * lifts. Movement is held back while that is undecided.
+ *
+ * Timers only post a marker event of the source device, so all touch state belongs to the
+ * input thread. The right half's disconnect does the same: its release never arrives.
  *
  * Parameters: the ones in effect (`live`) and the stored ones (`saved`, settings key tcn/gst)
- * change only under params_mutex, from the Studio RPC thread or the key. &tgs only flips the
- * on/off flags, in effect and stored at once, so Studio always shows what the key did.
- *
- * Rim scroll: a touch stays undecided until its peak excursion exceeds tap_move. The next
- * aux sample must lie in the outer rim_width percent of the calibrated ellipse (or beyond it).
- * The cursor moves while the net angle from that sample accumulates. At rim_start_deg,
- * REL_X/REL_Y in the following frames keep their sync but carry zero, and each aux sample
- * turns its angle step into REL_WHEEL (rim_steps per 90 degrees,
- * clockwise = down unless rim_reverse) on the listeners of wheel-device. Movement before that
- * point is not replayed as wheel. Moving inwards past the band's exit radius, an angle jump
- * over 90 degrees, moving on without a new aux sample for aux-timeout-ms (a resting finger
- * gets none and keeps scrolling), a layer of a listener override (the scroller layers), a
- * malformed aux event or the release end it for the rest of the touch. Aux samples follow
- * their REL frame, so a change applies from the next REL_X, and a frame's REL_X decides for
- * its REL_Y.
- *
- * Fail-open: when a gesturing touch gets no source event for contact-timeout-ms, it stops
- * gesturing, a forwarded BTN_TOUCH press is released once the way the right half ends a touch
- * (the late real release is dropped), and the gestures stay off until the next touch. The timer
- * only posts a marker event into the input queue, so all touch state lives on the input thread.
+ * change only under params_mutex, from the Studio RPC thread or the &tgs key.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -41,6 +32,7 @@
 #define DT_DRV_COMPAT toucan_input_gestures
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <zephyr/device.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
@@ -53,9 +45,11 @@
 #include <zephyr/sys/iterable_sections.h>
 
 #include <dt-bindings/toucan/touch_gestures.h>
-#include <zmk/behavior.h>
+#include <zmk/event_manager.h>
+#include <zmk/events/battery_state_changed.h>
+#include <zmk/events/position_state_changed.h>
 #include <zmk/keymap.h>
-#include <zmk/virtual_key_position.h>
+#include <zmk/matrix.h>
 
 #include <toucan/touch_gestures.h>
 
@@ -63,179 +57,274 @@ LOG_MODULE_REGISTER(toucan_gestures, CONFIG_ZMK_LOG_LEVEL);
 
 BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) == 1,
              "one toucan,input-gestures node: its parameters are global");
+BUILD_ASSERT(ZMK_KEYMAP_LEN > TCN_SLOT_COUNT, "the matrix transform lacks the gesture positions");
 
 #define NODE DT_DRV_INST(0)
 #define SELF DEVICE_DT_GET(NODE)
 #define SOURCE DEVICE_DT_GET(DT_PHANDLE(NODE, device))
-#define AUX_CODE DT_PROP(NODE, aux_code)
-#define CONTACT_TIMEOUT_MS DT_PROP(NODE, contact_timeout_ms)
-#define AUX_TIMEOUT_MS DT_PROP(NODE, aux_timeout_ms)
-#define RIM_BUILT (AUX_CODE != 0 && DT_NODE_HAS_PROP(NODE, wheel_device))
-#if DT_NODE_HAS_PROP(NODE, wheel_device)
-#define WHEEL DEVICE_DT_GET(DT_PHANDLE(NODE, wheel_device))
-#else
-#define WHEEL NULL
-#endif
+#define OUTPUT DEVICE_DT_GET(DT_PHANDLE(NODE, output_device))
+#define PAD_WIDTH DT_PROP(NODE, width)
+#define PAD_HEIGHT DT_PROP(NODE, height)
+#define CLICK_MS DT_PROP(NODE, click_ms)
 
-#define CHECK_DT_DEFAULT(field, lo, hi)                                                            \
-    BUILD_ASSERT(IN_RANGE(DT_PROP(NODE, field), lo, hi), "DT " #field " is out of range");
-TCN_GESTURE_TAP_RANGES(CHECK_DT_DEFAULT)
-TCN_GESTURE_RIM_RANGES(CHECK_DT_DEFAULT)
-BUILD_ASSERT(!DT_PROP(NODE, rim) || RIM_BUILT, "rim scroll needs aux-code and wheel-device");
+/* Finger events of the trackpad driver (TPS43_FINGER_CODE). */
+#define FINGER_CODE 0x7F10
+#define MAX_FINGERS 5
 
-#define RIM_UNIT 512
-#define RIM_LOG(...)                                                                              \
-    do {                                                                                          \
-        if (IS_ENABLED(CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM)) {                                     \
-            LOG_INF(__VA_ARGS__);                                                                 \
-        }                                                                                         \
-    } while (0)
-#define RIM_JUMP 16384    /* 90 degrees in 1/65536 turns */
-#define RIM_QUARTER 16384 /* wheel steps are counted per 90 degrees */
-#define RIM_PROOF_ANGLE (65536 * 35 / 360)
-#define RIM_CHORD2 (40 * 40)
-/* Net raw movement that always changes the right's 0..1024 position (1.75 / 1.375 counts per
- * unit), so an aux sample is due; the right skips unchanged positions (aux-abs-on-change). */
-#define AUX_DUE_MOVE 2
+/* Markers: posted as events of the source device and consumed here. */
+#define MARKER_LOST 0x7F01
+#define MARKER_LONG_PRESS 0x7F02
+#define MARKER_TWO_TAP 0x7F03
+#define MARKER_INERTIA 0x7F04
 
-/* Layers of the listener overrides (the scroller): rim scroll yields to them. */
-#define TGS_LAYER_BIT(node, prop, idx) | BIT(DT_PROP_BY_IDX(node, prop, idx))
-#define TGS_CHILD_LAYERS(child) DT_FOREACH_PROP_ELEM(child, layers, TGS_LAYER_BIT)
-#define TGS_LISTENER_LAYERS(listener)                                                              \
-    | (DT_SAME_NODE(DT_PHANDLE(listener, device), NODE)                                            \
-           ? (0 DT_FOREACH_CHILD(listener, TGS_CHILD_LAYERS))                                      \
-           : 0)
-#if !IS_ENABLED(CONFIG_TOUCAN_TOUCH_GESTURES_DIAG_NOCHAIN)
-static const zmk_keymap_layers_state_t override_layers =
-    0 DT_FOREACH_STATUS_OKAY(zmk_input_listener, TGS_LISTENER_LAYERS);
-#endif
+/* 0.1 mm in sensor counts */
+#define TENTH_MM(value) ((int32_t)(value) * 476 / 100)
 
-/* Watchdog marker: posted as an event of the source device and consumed here. */
-#define MARKER_TYPE INPUT_EV_MSC
-#define MARKER_CODE 0x7F01
+#define DECIDE_MOVE 40     /* two fingers: movement that tells scroll, pinch and rotation apart */
+#define DRAG_MOVE 30       /* three-finger drag */
+#define ZONE_LEAVE 60      /* away from the edge: cursor movement after all */
+#define CORNER_SWIPE 150   /* both axes together, towards the centre */
+#define CORNER_LEAVE 300   /* on one axis, without a corner swipe: cursor movement after all */
+#define FLICK_MOVE 285     /* 6 mm: a flick covers it within flick_ms */
+#define FLICK_SHORT 143    /* shortest flick that ends earlier, at the same speed */
+#define REST_MS 150        /* a finger down this long counts as resting for TipTap and slow-down */
+#define MULTI_TAP_MS 60    /* several fingers never land and lift at once */
+#define INERTIA_MS 10
+#define INERTIA_IDLE_MS 40 /* no movement for this long before the lift: no inertia */
 
-/* A virtual key position after those of the input-processor behaviors. */
-#define CLICK_POSITION                                                                             \
-    ZMK_VIRTUAL_KEY_POSITION_BEHAVIOR_INPUT_PROCESSOR(                                             \
-        0, DT_NUM_INST_STATUS_OKAY(zmk_input_processor_behaviors))
-
-#define DT_DEFAULTS                                                                                \
-    {                                                                                              \
-        .tap_ms = DT_PROP(NODE, tap_ms),                                                           \
-        .tap_move = DT_PROP(NODE, tap_move),                                                       \
-        .rim_width = DT_PROP(NODE, rim_width),                                                     \
-        .rim_start_deg = DT_PROP(NODE, rim_start_deg),                                             \
-        .rim_steps = DT_PROP(NODE, rim_steps),                                                     \
-        .tap = DT_PROP(NODE, tap),                                                                 \
-        .rim = DT_PROP(NODE, rim),                                                                 \
-        .rim_reverse = DT_PROP(NODE, rim_reverse),                                                 \
-    }
-
-static const struct tcn_gesture_params dt_defaults = DT_DEFAULTS;
-
-/* Written under params_mutex by the RPC and the key; the input thread copies `live` in
- * refresh() under the spinlock (it never takes the mutex, which may be held during a flash
- * write). */
-static K_MUTEX_DEFINE(params_mutex);
-static struct k_spinlock lock;
-static struct tcn_gesture_params live = DT_DEFAULTS;
-static struct tcn_gesture_params saved = DT_DEFAULTS;
-static atomic_t generation = ATOMIC_INIT(1);
-static atomic_t aux_seen;
-#if !IS_ENABLED(CONFIG_TOUCAN_TOUCH_GESTURES_DIAG_NOCHAIN)
-static const struct zmk_behavior_binding click_binding = ZMK_KEYMAP_EXTRACT_BINDING(0, NODE);
-
-struct rim_point {
-    uint16_t x, y;
+static const struct tcn_gesture_params defaults = {
+#define FIELD(name, lo, hi, def) .name = def,
+    TCN_GESTURE_NUMBERS(FIELD)
+#undef FIELD
+#define FIELD(name, def) .name = def,
+    TCN_GESTURE_FLAGS(FIELD)
+#undef FIELD
 };
 
-/* Prior in aux units: centre (520,505), axes (380,480), slightly inside the modeled
- * (390,495) sensor ellipse. Retain the inner of two successive extreme samples. */
-static struct rim_point rim_min = {140, 25};
-static struct rim_point rim_max = {900, 985};
-static struct rim_point rim_prev;
+/* Written under params_mutex; the input thread copies `live` in refresh() under the spinlock
+ * (it never takes the mutex, which may be held during a flash write). */
+static K_MUTEX_DEFINE(params_mutex);
+static struct k_spinlock lock;
+static struct tcn_gesture_params live;
+static struct tcn_gesture_params saved;
+static atomic_t generation = ATOMIC_INIT(1);
 
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-static struct {
-    uint32_t samples, last_ms, max_gap;
-    uint32_t frames, last_frame_ms, max_frame_gap;
-    struct rim_point min, max;
-    int32_t wheel;
-    uint32_t path;
-} rim_diag;
-#endif
+enum mode {
+    MODE_CURSOR,
+    MODE_ZONE, /* one finger, started in a corner or at an edge; movement held back */
+    MODE_EDGE,
+    MODE_LONG_PRESS,
+    MODE_TIP, /* a second finger joined a resting one */
+    MODE_TWO, /* two fingers, undecided */
+    MODE_FLICK, /* two fingers sideways: a flick, or a scroll when too slow */
+    MODE_SCROLL,
+    MODE_PINCH,
+    MODE_ROTATE,
+    MODE_THREE, /* three or more fingers */
+    MODE_THREE_DRAG,
+    MODE_DONE, /* nothing more until the touch ends */
+};
+
+enum { ZONE_NONE = -1, ZONE_EDGE = 4 }; /* 0-3 corners, 4-7 edges */
+
+struct point {
+    int32_t x, y;
+};
 
 /* Input thread only. */
 static struct {
     struct tcn_gesture_params cfg; /* snapshot of `live` */
     atomic_val_t generation;
-    bool on;           /* a gesture is enabled */
-    bool touch;        /* a forwarded BTN_TOUCH press waits for its release */
-    bool drop_release; /* fail-open released `touch`; drop its late real release */
-    bool armed;        /* this touch is gesturing */
-    bool tap;          /* this touch may still click */
-    bool touch_aux;    /* this touch carried aux coordinates */
-    bool zero_frame;   /* REL_X of this frame was zeroed: zero its REL_Y too */
-    uint8_t contact;   /* armed touch counter, carried by the watchdog marker */
-    int64_t position[2]; /* raw REL displacement from touch-down */
-    uint32_t excursion;  /* peak Manhattan distance from touch-down */
+
+    /* the touch */
+    bool touch; /* a forwarded BTN_TOUCH press waits for its release */
+    bool tap;   /* may still be a tap */
+    bool hold;  /* keeps the button of the previous tap down */
+    enum mode mode;
+    int zone;
+    uint8_t mask; /* fingers of the last report */
+    uint8_t max_fingers;
+    struct point finger[MAX_FINGERS];
     uint32_t start_ms;
-    uint32_t last_ms;
-    enum { RIM_NONE, RIM_CANDIDATE, RIM_ACTIVE, RIM_DONE } rim;
-    uint16_t rim_angle; /* last aux angle, 1/65536 turns */
-    int32_t rim_acc;    /* candidate: net signed angle */
-    int16_t chord_x, chord_y;
-    uint16_t chord_polar, first_polar, first_heading;
-    uint32_t proof_min2, proof_max2;
-    bool have_heading;
-    int32_t rim_rem;    /* active: wheel remainder, 1/RIM_QUARTER steps */
-    uint32_t rim_in2;   /* squared radius where the band starts */
-    uint32_t rim_out2;  /* squared radius below which the touch left the band */
-    uint32_t rim_start; /* rim_start_deg in 1/65536 turns */
-    struct rim_point rim_min, rim_max; /* fixed for this touch */
-    int32_t aux_net[2]; /* active: raw REL_X/REL_Y since the last aux sample */
-    bool aux_due;       /* active: the finger moved enough for a new aux sample */
-    uint32_t aux_due_ms;
+    struct point move; /* single finger since touch-down */
+    struct point rel;  /* REL frame being received */
+
+    /* report being received */
+    uint8_t next_mask;
+    struct point next[MAX_FINGERS];
+
+    /* several fingers */
+    struct point travel; /* mean movement in 1/60 counts */
+    int32_t radial;      /* change of the distance between two fingers */
+    int32_t angle;       /* rotation in 1/1000 rad, clockwise positive */
+    int32_t steps;       /* movement not turned into actions yet */
+    struct point rest;   /* output remainders */
+    uint32_t flick_start_ms;
+    uint32_t flick_span; /* until the last report with both fingers */
+
+    /* TipTap */
+    uint8_t resting; /* slot of the resting finger */
+    bool tip_tap;
+    uint32_t tip_ms;
+    struct point tip;
+
+    /* inertia: 1/256 counts per INERTIA_MS */
+    bool inertia, inertia_scroll;
+    struct point velocity;
+    uint32_t velocity_ms;
+
+    bool two_tap; /* the first of two two-finger taps waits */
+    uint32_t two_tap_ms;
 } st;
 
-/* ---------------------------------------------------------------- click (system work queue) */
+/* Session number, for markers of a touch that is over. */
+static uint16_t session;
 
-static atomic_t click_busy;
-static bool click_down;
+/* ---------------------------------------------------------------- actions (system work queue) */
 
-static int invoke_click(bool pressed) {
-    const struct zmk_behavior_binding_event event = {
-        .position = CLICK_POSITION,
-        .timestamp = k_uptime_get(),
-#if IS_ENABLED(CONFIG_ZMK_SPLIT)
+static void press_slot(uint8_t slot, bool pressed) {
+    raise_zmk_position_state_changed((struct zmk_position_state_changed){
         .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
-#endif
-    };
-    int err = zmk_behavior_invoke_binding(&click_binding, event, pressed);
-    if (err < 0) {
-        LOG_ERR("Tap click %s failed: %d", pressed ? "press" : "release", err);
-    }
-    return err;
+        .position = TCN_GESTURE_FIRST_POSITION + slot,
+        .state = pressed,
+        .timestamp = k_uptime_get(),
+    });
 }
 
-static void click_release_cb(struct k_work *work) {
-    if (click_down) {
-        click_down = false;
-        invoke_click(false);
+struct action {
+    uint8_t slot;
+    bool pressed;
+};
+
+K_MSGQ_DEFINE(action_queue, sizeof(struct action), 32, 1);
+
+static void action_cb(struct k_work *work) {
+    struct action action;
+    while (k_msgq_get(&action_queue, &action, K_NO_WAIT) == 0) {
+        press_slot(action.slot, action.pressed);
     }
-    atomic_clear(&click_busy);
 }
+
+static K_WORK_DEFINE(action_work, action_cb);
+
+static void queue_action(uint8_t slot, bool pressed) {
+    const struct action action = {.slot = slot, .pressed = pressed};
+    k_msgq_put(&action_queue, &action, K_FOREVER);
+    k_work_submit(&action_work);
+}
+
+static void fire(uint8_t slot) {
+    queue_action(slot, true);
+    queue_action(slot, false);
+}
+
+/* Taps keep their action pressed for click-ms, or for the drag window. The input thread starts
+ * a click (IDLE -> PENDING), holds it for a second touch (PENDING -> PENDING_HELD, DOWN -> HELD)
+ * and ends the hold (-> PENDING, -> RELEASING); the work queue does the rest. */
+enum {
+    CLICK_IDLE,
+    CLICK_PENDING,
+    CLICK_PENDING_HELD, /* pressed soon, and then HELD */
+    CLICK_DOWN,         /* released by click_release_work */
+    CLICK_HELD,         /* released when the touch ends */
+    CLICK_RELEASING,
+};
+static atomic_t click_state = ATOMIC_INIT(CLICK_IDLE);
+static atomic_t click_again = ATOMIC_INIT(0); /* click once more after the release */
+static uint8_t click_slot;                    /* written while IDLE */
+static uint16_t click_drag_ms;                /* written while IDLE; 0 = no drag window */
+
+static void click_release_cb(struct k_work *work);
 
 static K_WORK_DELAYABLE_DEFINE(click_release_work, click_release_cb);
 
 static void click_press_cb(struct k_work *work) {
-    click_down = invoke_click(true) >= 0;
-    k_work_schedule(&click_release_work, K_MSEC(DT_PROP(NODE, click_ms)));
+    if (!atomic_cas(&click_state, CLICK_PENDING, CLICK_DOWN) &&
+        !atomic_cas(&click_state, CLICK_PENDING_HELD, CLICK_HELD)) {
+        return;
+    }
+    press_slot(click_slot, true);
+    if (atomic_get(&click_state) == CLICK_DOWN) {
+        k_work_reschedule(&click_release_work, K_MSEC(click_drag_ms ? click_drag_ms : CLICK_MS));
+    }
 }
 
-static K_WORK_DEFINE(click_press_work, click_press_cb);
+static K_WORK_DELAYABLE_DEFINE(click_press_work, click_press_cb);
 
-/* ---------------------------------------------------------------- input thread */
+static void click_release_cb(struct k_work *work) {
+    if (!atomic_cas(&click_state, CLICK_DOWN, CLICK_RELEASING) &&
+        atomic_get(&click_state) != CLICK_RELEASING) {
+        return; /* held by a second touch */
+    }
+    press_slot(click_slot, false);
+    if (atomic_cas(&click_again, 1, 0)) {
+        click_drag_ms = 0;
+        atomic_set(&click_state, CLICK_PENDING);
+        /* Long enough for the host to see the release. */
+        k_work_reschedule(&click_press_work, K_MSEC(CLICK_MS));
+        return;
+    }
+    atomic_set(&click_state, CLICK_IDLE);
+}
+
+/* A touch starts: keep the button of the tap just before it down. */
+static bool hold_click(void) {
+    if (atomic_get(&click_state) == CLICK_IDLE || !click_drag_ms) {
+        return false;
+    }
+    return atomic_cas(&click_state, CLICK_DOWN, CLICK_HELD) ||
+           atomic_cas(&click_state, CLICK_PENDING, CLICK_PENDING_HELD);
+}
+
+/* The touch ended, or turned into another gesture. */
+static void end_hold(bool again) {
+    st.hold = false;
+    if (atomic_cas(&click_state, CLICK_PENDING_HELD, CLICK_PENDING)) {
+        return; /* not pressed yet: completes as a plain click */
+    }
+    atomic_set(&click_again, again);
+    if (atomic_cas(&click_state, CLICK_HELD, CLICK_RELEASING)) {
+        k_work_reschedule(&click_release_work, K_NO_WAIT);
+    } else {
+        atomic_set(&click_again, 0);
+    }
+}
+
+static void click(uint8_t slot) {
+    if (atomic_get(&click_state) != CLICK_IDLE) {
+        fire(slot); /* the previous tap is still being released */
+        return;
+    }
+    click_slot = slot;
+    click_drag_ms = slot == TCN_SLOT_TAP1 && st.cfg.drag ? st.cfg.drag_ms : 0;
+    atomic_set(&click_state, CLICK_PENDING);
+    k_work_reschedule(&click_press_work, K_NO_WAIT);
+}
+
+/* ---------------------------------------------------------------- timers */
+
+static void post_marker(uint16_t code, int32_t value) {
+    if (input_report(SOURCE, INPUT_EV_MSC, code, value, true, K_NO_WAIT) < 0) {
+        LOG_WRN("Input queue full; marker 0x%04x dropped", code);
+    }
+}
+
+static atomic_t long_press_session;
+static atomic_t two_tap_session;
+
+static void long_press_cb(struct k_work *work) {
+    post_marker(MARKER_LONG_PRESS, atomic_get(&long_press_session));
+}
+static void two_tap_cb(struct k_work *work) {
+    post_marker(MARKER_TWO_TAP, atomic_get(&two_tap_session));
+}
+static void inertia_cb(struct k_work *work) { post_marker(MARKER_INERTIA, 0); }
+
+static K_WORK_DELAYABLE_DEFINE(long_press_work, long_press_cb);
+static K_WORK_DELAYABLE_DEFINE(two_tap_work, two_tap_cb);
+static K_WORK_DELAYABLE_DEFINE(inertia_work, inertia_cb);
+
+/* ---------------------------------------------------------------- output (input thread) */
 
 static void dispatch(const struct device *dev, uint8_t type, uint16_t code, int32_t value,
                      bool sync) {
@@ -248,38 +337,474 @@ static void dispatch(const struct device *dev, uint8_t type, uint16_t code, int3
     }
 }
 
-static void forward(uint8_t type, uint16_t code, int32_t value, bool sync) {
-    dispatch(SELF, type, code, value, sync);
-}
-
-static void watchdog_expired(struct k_timer *timer) {
-    /* Timer context: hand the check to the input thread; retry while its queue is full. */
-    const int32_t contact = (int32_t)(uintptr_t)k_timer_user_data_get(timer);
-    if (input_report(SOURCE, MARKER_TYPE, MARKER_CODE, contact, false, K_NO_WAIT) < 0) {
-        k_timer_start(timer, K_MSEC(10), K_NO_WAIT);
+static void move_cursor(int32_t x, int32_t y) {
+    if (x || y) {
+        dispatch(SELF, INPUT_EV_REL, INPUT_REL_X, x, false);
+        dispatch(SELF, INPUT_EV_REL, INPUT_REL_Y, y, true);
     }
 }
 
-K_TIMER_DEFINE(tcn_gesture_watchdog, watchdog_expired, NULL);
-
-static void start_watchdog(uint32_t ms) {
-    k_timer_user_data_set(&tcn_gesture_watchdog, (void *)(uintptr_t)st.contact);
-    k_timer_start(&tcn_gesture_watchdog, K_MSEC(ms), K_NO_WAIT);
-}
-
-static void rim_end(const char *reason) {
-    if (st.rim == RIM_ACTIVE || st.rim == RIM_CANDIDATE) {
-        RIM_LOG("Rim end: %s", reason);
+/* Finger movement; the larger axis scrolls. */
+static void scroll(int32_t x, int32_t y) {
+    const bool horizontal = abs(x) > abs(y);
+    int32_t value = horizontal ? x : -y;
+    if (st.cfg.scroll_reverse) {
+        value = -value;
     }
-    st.rim = RIM_DONE;
+    if (value) {
+        dispatch(OUTPUT, INPUT_EV_REL, horizontal ? INPUT_REL_HWHEEL : INPUT_REL_WHEEL, value,
+                 true);
+    }
 }
 
-static void disarm(const char *reason) {
-    st.armed = false;
+/* Whole units of a remainder kept in 1/scale units. */
+static int32_t take(int32_t *rest, int32_t scale) {
+    const int32_t whole = *rest / scale;
+    *rest -= whole * scale;
+    return whole;
+}
+
+static void track_velocity(int32_t x, int32_t y, uint32_t now) {
+    const uint32_t elapsed = now - st.velocity_ms;
+    st.velocity_ms = now;
+    if (elapsed > INERTIA_IDLE_MS) {
+        st.velocity = (struct point){0};
+        return;
+    }
+    const int32_t ms = MAX(elapsed, 5);
+    st.velocity.x = (st.velocity.x + x * 256 * INERTIA_MS / ms) / 2;
+    st.velocity.y = (st.velocity.y + y * 256 * INERTIA_MS / ms) / 2;
+}
+
+static void start_inertia(bool is_scroll, uint32_t now) {
+    const uint16_t strength = is_scroll ? st.cfg.scroll_inertia : st.cfg.cursor_inertia;
+    if (!strength || now - st.velocity_ms > INERTIA_IDLE_MS ||
+        abs(st.velocity.x) + abs(st.velocity.y) < 4 * 256) {
+        return;
+    }
+    st.inertia = true;
+    st.inertia_scroll = is_scroll;
+    st.rest = (struct point){0};
+    k_work_reschedule(&inertia_work, K_MSEC(INERTIA_MS));
+}
+
+static void on_inertia(void) {
+    if (!st.inertia) {
+        return;
+    }
+    const uint16_t strength = st.inertia_scroll ? st.cfg.scroll_inertia : st.cfg.cursor_inertia;
+    const int32_t decay = 850 + strength * 150 / 100; /* of 1024, per INERTIA_MS */
+    st.velocity.x = st.velocity.x * decay / 1024;
+    st.velocity.y = st.velocity.y * decay / 1024;
+    if (abs(st.velocity.x) + abs(st.velocity.y) < 256 / 2) {
+        st.inertia = false;
+        return;
+    }
+    st.rest.x += st.velocity.x;
+    st.rest.y += st.velocity.y;
+    const int32_t x = take(&st.rest.x, 256);
+    const int32_t y = take(&st.rest.y, 256);
+    if (st.inertia_scroll) {
+        scroll(x, y);
+    } else {
+        move_cursor(x, y);
+    }
+    k_work_reschedule(&inertia_work, K_MSEC(INERTIA_MS));
+}
+
+/* ---------------------------------------------------------------- one finger */
+
+static int find_zone(struct point p) {
+    const struct tcn_gesture_params *cfg = &st.cfg;
+    const int32_t margin = TENTH_MM(cfg->right_margin);
+    if (cfg->corner_tap || cfg->corner_swipe) {
+        const int32_t size = TENTH_MM(cfg->corner_size);
+        const bool left = p.x < size, right = p.x >= PAD_WIDTH - margin - size;
+        const bool top = p.y < size, bottom = p.y >= PAD_HEIGHT - size;
+        if ((left || right) && (top || bottom)) {
+            return (bottom ? 2 : 0) + (right ? 1 : 0);
+        }
+    }
+    if (cfg->edge) {
+        const int32_t width = TENTH_MM(cfg->edge_width);
+        if (p.y < width) {
+            return ZONE_EDGE;
+        }
+        if (p.y >= PAD_HEIGHT - width) {
+            return ZONE_EDGE + 1;
+        }
+        if (p.x < width) {
+            return ZONE_EDGE + 2;
+        }
+        if (p.x >= PAD_WIDTH - margin - width) {
+            return ZONE_EDGE + 3;
+        }
+    }
+    return ZONE_NONE;
+}
+
+static void slide_edge(int32_t along) {
+    const int edge = st.zone - ZONE_EDGE;
+    const int32_t step = TENTH_MM(st.cfg.edge_step);
+    st.steps += along;
+    for (int32_t n = take(&st.steps, step); n; n += n < 0 ? 1 : -1) {
+        fire(TCN_SLOT_EDGE + 2 * edge + (n > 0));
+    }
+}
+
+/* Decides what a touch that started in a zone is. */
+static void move_in_zone(void) {
+    if (st.zone < ZONE_EDGE) {
+        const int32_t x = st.zone & 1 ? -st.move.x : st.move.x; /* towards the centre */
+        const int32_t y = st.zone & 2 ? -st.move.y : st.move.y;
+        if (!st.cfg.corner_swipe) {
+            if (!st.tap) {
+                st.mode = MODE_CURSOR;
+            }
+        } else if (x + y >= CORNER_SWIPE && 4 * MIN(x, y) >= MAX(x, y)) {
+            /* 14 to 76 degrees: a finger reaching for a far corner rarely moves at 45. */
+            fire(TCN_SLOT_CORNER_SWIPE + st.zone);
+            st.mode = MODE_DONE;
+        } else if (MAX(abs(x), abs(y)) >= CORNER_LEAVE || MIN(x, y) <= -ZONE_LEAVE) {
+            st.mode = MODE_CURSOR;
+        }
+        return;
+    }
+    const bool horizontal = st.zone < ZONE_EDGE + 2;
+    const int32_t along = horizontal ? st.move.x : st.move.y;
+    const int32_t across = horizontal ? st.move.y : st.move.x;
+    if (abs(across) >= ZONE_LEAVE && 2 * abs(across) > abs(along)) {
+        st.mode = MODE_CURSOR;
+    } else if (abs(along) >= MAX(TENTH_MM(st.cfg.edge_step), st.cfg.tap_move + 1) &&
+               abs(along) > 2 * abs(across)) {
+        st.mode = MODE_EDGE;
+        st.steps = 0;
+        slide_edge(along);
+    }
+}
+
+static void on_single_move(int32_t x, int32_t y, uint32_t now) {
+    st.move.x += x;
+    st.move.y += y;
+    if (abs(st.move.x) + abs(st.move.y) > st.cfg.tap_move) {
+        st.tap = false;
+    }
+    switch (st.mode) {
+    case MODE_ZONE:
+        move_in_zone();
+        return;
+    case MODE_EDGE:
+        slide_edge(st.zone < ZONE_EDGE + 2 ? x : y);
+        return;
+    case MODE_CURSOR:
+        if (st.hold && st.tap) {
+            if (now - st.start_ms <= st.cfg.tap_ms) {
+                return; /* a double click must not turn into a tiny drag */
+            }
+            st.tap = false;
+        }
+        track_velocity(x, y, now);
+        move_cursor(x, y);
+        return;
+    case MODE_LONG_PRESS:
+        move_cursor(x, y);
+        return;
+    default:
+        return; /* the finger left over from a gesture */
+    }
+}
+
+static void on_long_press(void) {
+    if (!st.touch || !st.tap || st.hold || st.max_fingers > 1 ||
+        (st.mode != MODE_CURSOR && st.mode != MODE_ZONE)) {
+        return;
+    }
     st.tap = false;
-    rim_end(reason);
-    k_timer_stop(&tcn_gesture_watchdog);
+    st.mode = MODE_LONG_PRESS;
+    queue_action(TCN_SLOT_LONG_PRESS, true);
 }
+
+/* ---------------------------------------------------------------- several fingers */
+
+static int32_t root(uint32_t value) {
+    uint32_t result = 0;
+    for (uint32_t bit = BIT(30); bit; bit >>= 2) {
+        if (value >= result + bit) {
+            value -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+    }
+    return result;
+}
+
+static void reset_multi(void) {
+    st.travel = st.rest = (struct point){0};
+    st.radial = st.angle = st.steps = 0;
+}
+
+/* Movement of the finger pair since the last report, into radial and angle. */
+static void measure_pair(void) {
+    const int a = find_lsb_set(st.mask) - 1;
+    const int b = find_msb_set(st.mask) - 1;
+    const struct point u = {st.finger[b].x - st.finger[a].x, st.finger[b].y - st.finger[a].y};
+    const struct point v = {st.next[b].x - st.next[a].x, st.next[b].y - st.next[a].y};
+    const int32_t before = root(u.x * u.x + u.y * u.y);
+    const int32_t after = root(v.x * v.x + v.y * v.y);
+    st.radial += after - before;
+    if (before && after) {
+        st.angle += (int64_t)(u.x * v.y - u.y * v.x) * 1000 / ((int64_t)before * after);
+    }
+}
+
+static void decide_two(uint32_t now) {
+    const int32_t move = MAX(abs(st.travel.x), abs(st.travel.y)) / 60;
+    const int a = find_lsb_set(st.mask) - 1;
+    const int b = find_msb_set(st.mask) - 1;
+    const int32_t x = st.next[b].x - st.next[a].x, y = st.next[b].y - st.next[a].y;
+    const int32_t turn = (int64_t)abs(st.angle) * root(x * x + y * y) / 1000;
+    const int32_t pinch = abs(st.radial);
+    const int32_t most = MAX(MAX(move, pinch), turn);
+    if (most <= st.cfg.tap_move) {
+        return;
+    }
+    st.tap = false;
+    if (most < DECIDE_MOVE) {
+        return;
+    }
+    if (st.cfg.zoom && pinch == most) {
+        st.mode = MODE_PINCH;
+        st.steps = st.radial;
+    } else if (st.cfg.rotate && turn == most) {
+        st.mode = MODE_ROTATE;
+        st.steps = st.angle;
+    } else if (st.cfg.flick && move == most && abs(st.travel.x) > 2 * abs(st.travel.y)) {
+        st.mode = MODE_FLICK;
+        st.flick_start_ms = now;
+        st.flick_span = 0;
+    } else if (st.cfg.scroll && move == most) {
+        st.mode = MODE_SCROLL;
+        st.travel = (struct point){0};
+    } else {
+        return;
+    }
+    st.radial = st.angle = 0;
+}
+
+/* Fires when the fingers have covered `least` sideways fast enough. */
+static bool try_flick(int32_t least) {
+    const int32_t x = st.travel.x / 60, y = st.travel.y / 60;
+    if (abs(x) < least || abs(x) <= 2 * abs(y) ||
+        st.flick_span * FLICK_MOVE > (uint32_t)st.cfg.flick_ms * abs(x)) {
+        return false;
+    }
+    fire(x < 0 ? TCN_SLOT_FLICK_LEFT : TCN_SLOT_FLICK_RIGHT);
+    st.mode = MODE_DONE;
+    return true;
+}
+
+static void move_flick(uint32_t now) {
+    st.flick_span = now - st.flick_start_ms;
+    if (!try_flick(FLICK_MOVE) &&
+        (st.flick_span > st.cfg.flick_ms || abs(st.travel.x) <= 2 * abs(st.travel.y))) {
+        /* The movement held back so far is dropped: it would arrive as one jump. */
+        st.mode = st.cfg.scroll ? MODE_SCROLL : MODE_DONE;
+        st.travel = (struct point){0};
+    }
+}
+
+/* A finger lifted before the full distance. */
+static void end_flick(void) {
+    if (!try_flick(FLICK_SHORT)) {
+        st.mode = MODE_DONE;
+    }
+}
+
+static void fire_steps(int32_t step, uint8_t positive, uint8_t negative) {
+    for (int32_t n = take(&st.steps, step); n; n += n < 0 ? 1 : -1) {
+        fire(n > 0 ? positive : negative);
+    }
+}
+
+static void move_three(void) {
+    const struct point move = {st.travel.x / 60, st.travel.y / 60};
+    const int32_t distance = MAX(abs(move.x), abs(move.y));
+    if (distance > st.cfg.tap_move) {
+        st.tap = false;
+    }
+    if (st.cfg.three_finger_drag) {
+        if (distance >= DRAG_MOVE) {
+            st.tap = false;
+            st.mode = MODE_THREE_DRAG;
+            dispatch(OUTPUT, INPUT_EV_KEY, INPUT_BTN_0, 1, true);
+        }
+    } else if (st.cfg.swipe && distance >= st.cfg.swipe_move) {
+        st.tap = false;
+        st.mode = MODE_DONE;
+        fire(abs(move.y) >= abs(move.x)
+                 ? (move.y < 0 ? TCN_SLOT_SWIPE_UP : TCN_SLOT_SWIPE_DOWN)
+                 : (move.x < 0 ? TCN_SLOT_SWIPE_LEFT : TCN_SLOT_SWIPE_RIGHT));
+    }
+}
+
+/* The resting finger goes on moving the cursor while the other one taps or slows it down. */
+static void move_tip(uint8_t mask, uint32_t now) {
+    const uint8_t tip = mask & ~BIT(st.resting);
+    if (!(mask & BIT(st.resting))) {
+        st.mode = MODE_DONE;
+        return;
+    }
+    if (!tip) {
+        if (st.tip_tap && now - st.tip_ms <= st.cfg.tap_ms) {
+            fire(st.tip.x < st.finger[st.resting].x ? TCN_SLOT_TIPTAP_LEFT
+                                                    : TCN_SLOT_TIPTAP_RIGHT);
+        }
+        st.mode = MODE_CURSOR;
+        st.max_fingers = 1; /* the next finger may tap again */
+        return;
+    }
+    const struct point *at = &st.next[find_lsb_set(tip) - 1];
+    if (abs(at->x - st.tip.x) + abs(at->y - st.tip.y) > st.cfg.tap_move ||
+        now - st.tip_ms > st.cfg.tap_ms) {
+        st.tip_tap = false;
+        if (!st.cfg.slow_percent) {
+            st.mode = MODE_TWO;
+            reset_multi();
+            return;
+        }
+    }
+    const int32_t percent = st.cfg.slow_percent ? st.cfg.slow_percent : 100;
+    if (st.mask & BIT(st.resting)) {
+        st.rest.x += (st.next[st.resting].x - st.finger[st.resting].x) * percent;
+        st.rest.y += (st.next[st.resting].y - st.finger[st.resting].y) * percent;
+        const int32_t x = take(&st.rest.x, 100);
+        const int32_t y = take(&st.rest.y, 100);
+        move_cursor(x, y);
+    }
+}
+
+/* More fingers than before in this touch. */
+static void add_fingers(uint8_t mask, uint8_t count, uint32_t now) {
+    const bool resting = st.max_fingers == 1 && st.mask && now - st.start_ms >= REST_MS;
+    st.max_fingers = count;
+    if (st.hold) {
+        end_hold(false);
+    }
+    if (count >= 3) {
+        if (st.mode <= MODE_ZONE || st.mode == MODE_TIP || st.mode == MODE_TWO ||
+            st.mode == MODE_FLICK) {
+            st.mode = MODE_THREE;
+            reset_multi();
+        }
+        return;
+    }
+    if (st.mode > MODE_ZONE) {
+        return;
+    }
+    reset_multi();
+    if (resting && (st.cfg.tiptap || st.cfg.slow_percent)) {
+        const int tip = find_lsb_set(mask & ~st.mask) - 1;
+        st.mode = MODE_TIP;
+        st.tap = false;
+        st.resting = find_lsb_set(st.mask) - 1;
+        st.tip_tap = st.cfg.tiptap;
+        st.tip_ms = now;
+        st.tip = st.next[tip];
+    } else {
+        st.mode = MODE_TWO;
+    }
+}
+
+static void on_fingers(uint32_t now) {
+    const uint8_t mask = st.next_mask;
+    const uint8_t kept = mask & st.mask;
+    const uint8_t count = __builtin_popcount(mask);
+    st.next_mask = 0;
+
+    if (!st.mask && count == 1 && st.max_fingers == 0) {
+        st.zone = find_zone(st.next[find_lsb_set(mask) - 1]);
+        if (st.zone != ZONE_NONE && !st.hold) {
+            st.mode = MODE_ZONE;
+        }
+    }
+    if (count > st.max_fingers) {
+        if (count > 1) {
+            add_fingers(mask, count, now);
+        } else {
+            st.max_fingers = count;
+        }
+    } else if (kept) {
+        /* Fingers keep their slot, so this is right for any part of them. */
+        const int32_t weight = 60 / __builtin_popcount(kept);
+        struct point move = {0};
+        for (int i = 0; i < MAX_FINGERS; i++) {
+            if (kept & BIT(i)) {
+                move.x += (st.next[i].x - st.finger[i].x) * weight;
+                move.y += (st.next[i].y - st.finger[i].y) * weight;
+            }
+        }
+        st.travel.x += move.x;
+        st.travel.y += move.y;
+        const bool pair = count == 2 && kept == mask;
+        if (pair && st.mode >= MODE_TWO && st.mode <= MODE_ROTATE) {
+            measure_pair();
+        }
+        switch (st.mode) {
+        case MODE_TIP:
+            move_tip(mask, now);
+            break;
+        case MODE_TWO:
+            if (pair) {
+                decide_two(now);
+            }
+            break;
+        case MODE_FLICK:
+            if (pair) {
+                move_flick(now);
+            } else if (count < 2) {
+                end_flick();
+            }
+            break;
+        case MODE_SCROLL:
+            if (pair) {
+                const int32_t x = take(&st.travel.x, 60);
+                const int32_t y = take(&st.travel.y, 60);
+                track_velocity(x, y, now);
+                scroll(x, y);
+            }
+            break;
+        case MODE_PINCH:
+            st.steps += st.radial;
+            st.radial = 0;
+            fire_steps(st.cfg.zoom_step, TCN_SLOT_PINCH_OUT, TCN_SLOT_PINCH_IN);
+            break;
+        case MODE_ROTATE:
+            st.steps += st.angle;
+            st.angle = 0;
+            fire_steps(st.cfg.rotate_step * 1745 / 100, TCN_SLOT_ROTATE_CW, TCN_SLOT_ROTATE_CCW);
+            break;
+        case MODE_THREE:
+            move_three();
+            break;
+        case MODE_THREE_DRAG: {
+            const int32_t x = take(&st.travel.x, 60);
+            const int32_t y = take(&st.travel.y, 60);
+            move_cursor(x, y);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    st.mask = mask;
+    memcpy(st.finger, st.next, sizeof(st.finger));
+}
+
+/* ---------------------------------------------------------------- the touch */
+
+static uint32_t last_key_ms; /* written by the event manager; a torn guard is harmless */
+static bool key_seen;
 
 static void refresh(void) {
     const atomic_val_t gen = atomic_get(&generation);
@@ -288,398 +813,278 @@ static void refresh(void) {
     }
     k_spinlock_key_t key = k_spin_lock(&lock);
     st.cfg = live;
-    st.on = st.cfg.tap || (RIM_BUILT && st.cfg.rim);
     k_spin_unlock(&lock, key);
     st.generation = gen;
-    if (st.armed) {
-        LOG_DBG("Gesture settings changed during a touch; it stops gesturing");
-        disarm("settings changed");
-    }
 }
 
-static void fail_open(uint32_t idle_ms) {
-    LOG_WRN("Trackpad silent for %u ms during a touch: gestures off until the next touch", idle_ms);
-    disarm("contact timeout");
-    if (st.touch) {
-        st.touch = false;
-        st.drop_release = true;
-        forward(INPUT_EV_KEY, INPUT_BTN_TOUCH, 0, false);
-        forward(INPUT_EV_REL, INPUT_REL_X, 0, false);
-        forward(INPUT_EV_REL, INPUT_REL_Y, 0, true);
-    }
-    if (atomic_get(&click_busy)) {
-        k_work_reschedule(&click_release_work, K_NO_WAIT);
-    }
-}
-
-static void on_marker(int32_t contact) {
-    if (!st.armed || (uint8_t)contact != st.contact) {
-        return;
-    }
-    const uint32_t idle_ms = k_uptime_get_32() - st.last_ms;
-    if (idle_ms < CONTACT_TIMEOUT_MS) {
-        start_watchdog(CONTACT_TIMEOUT_MS - idle_ms);
-    } else {
-        fail_open(idle_ms);
-    }
-}
-
-static bool override_active(void) { return (zmk_keymap_layer_state() & override_layers) != 0; }
-
-/* Angle of (x, y) in 1/65536 turns, 0 along +x and growing towards +y (clockwise with y down).
- * Octant reduction and atan(t) ~ t * pi/4 + 0.273 t (1 - t); error below 0.25 degrees. */
-static uint16_t angle_of(int32_t x, int32_t y) {
-    const int32_t ax = x < 0 ? -x : x;
-    const int32_t ay = y < 0 ? -y : y;
-    const bool steep = ay > ax;
-    const int64_t t = ((int64_t)(steep ? ax : ay) << 15) / MAX(steep ? ay : ax, 1);
-    int32_t angle = (int32_t)((8192 * t + ((2847 * t * (32768 - t)) >> 15)) >> 15);
-    if (steep) {
-        angle = 16384 - angle;
-    }
-    if (x < 0) {
-        angle = 32768 - angle;
-    }
-    if (y < 0) {
-        angle = 65536 - angle;
-    }
-    return (uint16_t)angle;
-}
-
-/* Doubled coordinates retain half-count centres. Prior axis spans bound |result| < 1200. */
-static int32_t rim_normalize(int32_t v, int32_t min, int32_t max) {
-    return (2 * v - min - max) * RIM_UNIT / (max - min);
-}
-
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-static uint32_t rim_radius(uint32_t squared) {
-    uint32_t radius = 0;
-    for (uint32_t bit = 1024; bit != 0; bit >>= 1) {
-        const uint32_t trial = radius | bit;
-        if (trial * trial <= squared) {
-            radius = trial;
-        }
-    }
-    return radius;
-}
-#endif
-
-/* On sufficiently long chords, a rim arc turns its heading with its polar angle.
- * Use chord midpoints for tangency and reject sustained radial drift. */
-static bool rim_proven(int32_t x, int32_t y, uint32_t r2, uint16_t angle) {
-    st.proof_min2 = MIN(st.proof_min2, r2);
-    st.proof_max2 = MAX(st.proof_max2, r2);
-    const int32_t dx = x - st.chord_x, dy = y - st.chord_y;
-    if (dx * dx + dy * dy < RIM_CHORD2) {
+/* Returns false when the touch is ignored. */
+static bool touch_pressed(uint32_t now) {
+    st.inertia = false;
+    if (st.cfg.guard_ms && key_seen && now - last_key_ms < st.cfg.guard_ms) {
         return false;
     }
-    const int32_t mx = x + st.chord_x, my = y + st.chord_y;
-    const int32_t radial = mx * dx + my * dy;
-    const int32_t tangent = mx * dy - my * dx;
-    if (3 * abs(radial) > abs(tangent) ||
-        st.proof_max2 - st.proof_min2 > st.proof_min2 / 4) {
-        rim_end("non-tangential motion");
-        return false;
-    }
-    const uint16_t heading = angle_of(dx, dy);
-    const uint16_t polar = st.chord_polar + (int16_t)(angle - st.chord_polar) / 2;
-    st.chord_x = x;
-    st.chord_y = y;
-    st.chord_polar = angle;
-    if (!st.have_heading) {
-        st.have_heading = true;
-        st.first_polar = polar;
-        st.first_heading = heading;
-        return false;
-    }
-    const int32_t heading_turn = (int16_t)(heading - st.first_heading);
-    const int32_t turn = (int16_t)(polar - st.first_polar);
-    return (uint32_t)abs(st.rim_acc) >= MAX(st.rim_start, RIM_PROOF_ANGLE) &&
-           abs(turn) >= RIM_PROOF_ANGLE * 2 / 3 &&
-           (turn > 0) == (heading_turn > 0) &&
-           16 * abs(heading_turn) >= 15 * abs(turn);
-}
-
-static void rim_sample(uint32_t x, uint32_t y) {
-    if (override_active()) {
-        rim_end("scroller layer");
-        return;
-    }
-    const int32_t dx = rim_normalize(x, st.rim_min.x, st.rim_max.x);
-    const int32_t dy = rim_normalize(y, st.rim_min.y, st.rim_max.y);
-    const uint32_t r2 = dx * dx + dy * dy;
-    const uint16_t angle = angle_of(dx, dy);
-    const int16_t step = (int16_t)(angle - st.rim_angle);
-    st.rim_angle = angle;
-    st.aux_net[0] = st.aux_net[1] = 0;
-    st.aux_due = false;
-
-    if (st.rim == RIM_NONE) {
-        /* The first fresh coordinate after movement crossed tap_move decides candidacy. */
-        st.rim = r2 >= st.rim_in2 ? RIM_CANDIDATE : RIM_DONE;
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-        RIM_LOG("Rim start x=%u y=%u radius=%u/%u candidate=%u",
-                x, y, rim_radius(r2), RIM_UNIT, st.rim == RIM_CANDIDATE);
-#endif
-        st.rim_acc = 0;
-        st.chord_x = dx;
-        st.chord_y = dy;
-        st.chord_polar = angle;
-        st.proof_min2 = st.proof_max2 = r2;
-        st.have_heading = false;
-        return;
-    }
-    if (r2 < st.rim_out2 || abs(step) > RIM_JUMP) {
-        rim_end(r2 < st.rim_out2 ? "inner exit" : "angle jump");
-        return;
-    }
-    if (st.rim == RIM_CANDIDATE) {
-        st.rim_acc += step;
-        if (rim_proven(dx, dy, r2, angle)) {
-            RIM_LOG("Rim confirm net=%d/65536 turn after %u ms",
-                    st.rim_acc, st.last_ms - st.start_ms);
-            st.rim = RIM_ACTIVE;
-            st.rim_rem = 0;
-            st.tap = false;
-        } else if (abs(st.rim_acc) > RIM_JUMP + RIM_PROOF_ANGLE) {
-            rim_end("not a rim arc");
-        }
-        return;
-    }
-    const int32_t units = step * st.cfg.rim_steps + st.rim_rem;
-    const int32_t wheel = units / RIM_QUARTER;
-    st.rim_rem = units - wheel * RIM_QUARTER;
-    if (wheel != 0 && RIM_BUILT) {
-        const int32_t output = st.cfg.rim_reverse ? wheel : -wheel;
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-        rim_diag.wheel += output;
-#endif
-        dispatch(WHEEL, INPUT_EV_REL, INPUT_REL_WHEEL, output, true);
-    }
-}
-
-static void on_aux(int32_t value) {
-    const uint32_t x = value & 0x7FF;
-    const uint32_t y = (value >> 11) & 0x7FF;
-    if ((value >> 22) || x > 1024 || y > 1024) {
-        st.tap = false;
-        rim_end("malformed aux");
-        return;
-    }
-    if (!st.touch) {
-        return; /* not a coordinate of the current touch */
-    }
-    if (RIM_BUILT && st.armed && st.cfg.rim) {
-        if (st.touch_aux) {
-            rim_min.x = MIN(rim_min.x, MAX(rim_prev.x, x));
-            rim_min.y = MIN(rim_min.y, MAX(rim_prev.y, y));
-            rim_max.x = MAX(rim_max.x, MIN(rim_prev.x, x));
-            rim_max.y = MAX(rim_max.y, MIN(rim_prev.y, y));
-        }
-        rim_prev = (struct rim_point){x, y};
-    }
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-    if (rim_diag.samples++ == 0) {
-        rim_diag.min = rim_diag.max = (struct rim_point){x, y};
-    } else {
-        rim_diag.max_gap = MAX(rim_diag.max_gap, st.last_ms - rim_diag.last_ms);
-        rim_diag.min.x = MIN(rim_diag.min.x, x);
-        rim_diag.min.y = MIN(rim_diag.min.y, y);
-        rim_diag.max.x = MAX(rim_diag.max.x, x);
-        rim_diag.max.y = MAX(rim_diag.max.y, y);
-    }
-    rim_diag.last_ms = st.last_ms;
-#endif
-    st.touch_aux = true;
-    atomic_set(&aux_seen, 1);
-    if (st.armed && st.rim != RIM_DONE && st.excursion > st.cfg.tap_move) {
-        rim_sample(x, y);
-    }
-}
-
-static void touch_pressed(uint32_t now) {
-    if (st.armed) {
-        disarm("replaced contact");
-    }
+    session++;
     st.touch = true;
-    st.drop_release = false;
-    st.touch_aux = false;
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-    rim_diag.path = 0;
-    rim_diag.samples = rim_diag.max_gap = 0;
-    rim_diag.frames = rim_diag.max_frame_gap = 0;
-    rim_diag.wheel = 0;
-    rim_diag.min = rim_diag.max = (struct rim_point){0};
-#endif
-    st.position[0] = st.position[1] = 0;
-    st.excursion = 0;
-    if (!st.on) {
-        return;
-    }
-    st.armed = true;
-    st.tap = st.cfg.tap;
-    st.contact++;
+    st.tap = true;
+    st.mode = MODE_CURSOR;
+    st.zone = ZONE_NONE;
+    st.mask = st.next_mask = st.max_fingers = 0;
     st.start_ms = now;
-    st.rim = RIM_DONE;
-    if (RIM_BUILT && st.cfg.rim) {
-        st.rim_min = rim_min;
-        st.rim_max = rim_max;
-        const int32_t r_in = RIM_UNIT * (100 - st.cfg.rim_width) / 100;
-        const int32_t r_out = r_in - (RIM_UNIT - r_in) / 2;
-        st.rim_in2 = r_in * r_in;
-        st.rim_out2 = r_out * r_out;
-        st.rim_start = (uint32_t)st.cfg.rim_start_deg * 65536 / 360;
-        st.rim = RIM_NONE;
-    }
-    start_watchdog(CONTACT_TIMEOUT_MS);
-}
-
-/* Returns false when the release must be dropped. */
-static bool touch_released(uint32_t now) {
-    rim_end("release");
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-    if (RIM_BUILT && (st.touch || st.drop_release)) {
-        RIM_LOG("Rim summary aux=%u max_aux_gap=%u ms frames=%u max_frame_gap=%u ms "
-                "x=%u..%u y=%u..%u cal_x=%u..%u cal_y=%u..%u wheel=%d excursion=%u path=%u",
-                rim_diag.samples, rim_diag.max_gap, rim_diag.frames, rim_diag.max_frame_gap,
-                rim_diag.min.x, rim_diag.max.x, rim_diag.min.y, rim_diag.max.y,
-                rim_min.x, rim_max.x, rim_min.y, rim_max.y,
-                rim_diag.wheel, st.excursion, rim_diag.path);
-        /* With no aux samples, both ranges above are zero. */
-    }
-#endif
-    if (st.drop_release) {
-        st.drop_release = false;
-        return false;
-    }
-    st.touch = false;
-    atomic_set(&aux_seen, st.touch_aux);
-    if (!st.armed) {
-        return true;
-    }
-    const uint32_t held_ms = now - st.start_ms;
-    const bool click = st.tap && held_ms <= st.cfg.tap_ms;
-    LOG_DBG("Touch %u ms, excursion %u: %s", held_ms, st.excursion, click ? "click" : "no click");
-    disarm("release");
-    if (click) {
-        if (!atomic_cas(&click_busy, 0, 1)) {
-            LOG_DBG("Previous tap click still running");
-        } else if (k_work_submit(&click_press_work) < 0) {
-            atomic_clear(&click_busy);
-        }
+    st.move = st.rel = st.velocity = (struct point){0};
+    st.velocity_ms = now;
+    reset_multi();
+    st.hold = hold_click();
+    if (st.cfg.long_press && !st.hold) {
+        atomic_set(&long_press_session, session);
+        k_work_reschedule(&long_press_work, K_MSEC(st.cfg.long_press_ms));
     }
     return true;
 }
 
-static void on_move(uint16_t code, int32_t value, bool sync) {
-    const bool y = code == INPUT_REL_Y;
-    st.position[y] += value;
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-    const uint32_t step = value < 0 ? -(uint32_t)value : (uint32_t)value;
-    rim_diag.path += MIN(step, UINT32_MAX - rim_diag.path);
-#endif
-    /* Evaluate the vector after both components of the REL frame have arrived. */
-    if (y && sync) {
-        const uint64_t excursion = llabs(st.position[0]) + (uint64_t)llabs(st.position[1]);
-        st.excursion = MAX(st.excursion, (uint32_t)MIN(excursion, UINT32_MAX));
-        if (st.excursion > st.cfg.tap_move) {
-            st.tap = false;
+static void two_finger_tap(uint32_t now) {
+    if (!st.cfg.two_finger_double_tap) {
+        if (st.cfg.two_finger_tap) {
+            click(TCN_SLOT_TAP2);
+        }
+        return;
+    }
+    const uint32_t wait = st.cfg.drag_ms + st.cfg.tap_ms;
+    if (st.two_tap && now - st.two_tap_ms <= wait) {
+        st.two_tap = false;
+        click(TCN_SLOT_DOUBLE_TAP2);
+        return;
+    }
+    st.two_tap = true;
+    st.two_tap_ms = now;
+    atomic_set(&two_tap_session, session);
+    k_work_reschedule(&two_tap_work, K_MSEC(wait));
+}
+
+static void on_two_tap_timeout(uint16_t of_session) {
+    if (st.two_tap && of_session == (uint16_t)atomic_get(&two_tap_session)) {
+        st.two_tap = false;
+        if (st.cfg.two_finger_tap) {
+            click(TCN_SLOT_TAP2);
         }
     }
 }
 
-/* REL_X/REL_Y value to forward: zero while the rim scrolls, decided once per frame at REL_X.
- * Coordinates count as lost when the finger moved enough for a new aux sample (aux_due) and
- * none came for aux-timeout-ms; a resting finger sends none and keeps the scroll. */
-static int32_t frame_value(const struct input_event *evt, uint32_t now) {
-    if (st.rim == RIM_ACTIVE) {
-        int32_t *net = &st.aux_net[evt->code == INPUT_REL_Y];
-        *net = CLAMP(*net + evt->value, -AUX_DUE_MOVE, AUX_DUE_MOVE);
-        if (!st.aux_due && (*net == AUX_DUE_MOVE || *net == -AUX_DUE_MOVE)) {
-            st.aux_due = true;
-            st.aux_due_ms = now;
+/* Ends whatever the touch holds down. */
+static void end_touch(void) {
+    st.touch = false;
+    k_work_cancel_delayable(&long_press_work);
+    if (st.mode == MODE_THREE_DRAG) {
+        dispatch(OUTPUT, INPUT_EV_KEY, INPUT_BTN_0, 0, true);
+    } else if (st.mode == MODE_LONG_PRESS) {
+        queue_action(TCN_SLOT_LONG_PRESS, false);
+    }
+}
+
+static void touch_released(uint32_t now) {
+    end_touch();
+    if (st.mode == MODE_FLICK) {
+        end_flick();
+    }
+    const uint32_t limit = st.cfg.tap_ms + (st.max_fingers > 1 ? MULTI_TAP_MS : 0);
+    const bool tap = st.tap && now - st.start_ms <= limit;
+    if (st.hold) {
+        end_hold(tap);
+        return;
+    }
+    if (!tap) {
+        if (st.mode == MODE_CURSOR || st.mode == MODE_SCROLL) {
+            start_inertia(st.mode == MODE_SCROLL, now);
         }
+        return;
     }
-    if (evt->code == INPUT_REL_X) {
-        if (st.rim == RIM_ACTIVE) {
-            if (st.aux_due && now - st.aux_due_ms > AUX_TIMEOUT_MS) {
-                rim_end("aux timeout");
-            } else if (override_active()) {
-                rim_end("scroller layer");
-            }
+    switch (st.max_fingers) {
+    case 0:
+    case 1:
+        if (st.mode == MODE_ZONE && st.zone < ZONE_EDGE && st.cfg.corner_tap) {
+            fire(TCN_SLOT_CORNER_TAP + st.zone);
+        } else if (st.cfg.tap) {
+            click(TCN_SLOT_TAP1);
         }
-        st.zero_frame = st.rim == RIM_ACTIVE;
+        break;
+    case 2:
+        two_finger_tap(now);
+        break;
+    case 3:
+        if (st.cfg.three_finger_tap) {
+            click(TCN_SLOT_TAP3);
+        }
+        break;
+    default:
+        break;
     }
-    const int32_t value = st.zero_frame ? 0 : evt->value;
-    if (evt->code == INPUT_REL_Y) {
-        st.zero_frame = false;
+}
+
+static void source_lost(void) {
+    st.inertia = false;
+    if (st.touch) {
+        LOG_WRN("Right half disconnected during a touch; releasing it");
+        end_touch();
+        if (st.hold) {
+            end_hold(false);
+        }
+        dispatch(SELF, INPUT_EV_KEY, INPUT_BTN_TOUCH, 0, true);
     }
-    return value;
+}
+
+static void on_marker(uint16_t code, int32_t value) {
+    switch (code) {
+    case MARKER_LOST:
+        source_lost();
+        break;
+    case MARKER_LONG_PRESS:
+        if ((uint16_t)value == session) {
+            on_long_press();
+        }
+        break;
+    case MARKER_TWO_TAP:
+        on_two_tap_timeout(value);
+        break;
+    case MARKER_INERTIA:
+        on_inertia();
+        break;
+    default:
+        break;
+    }
 }
 
 static void source_event(struct input_event *evt) {
-    if (evt->type == MARKER_TYPE && evt->code == MARKER_CODE) {
-        on_marker(evt->value);
-        return;
-    }
-    refresh();
     const uint32_t now = k_uptime_get_32();
-    st.last_ms = now;
-
-    if (AUX_CODE && evt->type == INPUT_EV_ABS && evt->code == AUX_CODE) {
-        on_aux(evt->value);
-        return;
-    }
-
-    int32_t value = evt->value;
-    if (evt->type == INPUT_EV_KEY) {
+    refresh();
+    switch (evt->type) {
+    case INPUT_EV_KEY:
         if (evt->code != INPUT_BTN_TOUCH) {
-            st.tap = false; /* the trackpad reported its own button: no second click */
-        } else if (evt->value) {
-            touch_pressed(now);
-        } else if (!touch_released(now)) {
             return;
         }
-    } else if (evt->type == INPUT_EV_REL &&
-               (evt->code == INPUT_REL_X || evt->code == INPUT_REL_Y)) {
-#ifdef CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM
-        if (st.touch && evt->code == INPUT_REL_Y && evt->sync) {
-            if (rim_diag.frames++ != 0) {
-                rim_diag.max_frame_gap = MAX(rim_diag.max_frame_gap, now - rim_diag.last_frame_ms);
+        if (evt->value) {
+            if (touch_pressed(now)) {
+                dispatch(SELF, evt->type, evt->code, 1, true);
             }
-            rim_diag.last_frame_ms = now;
+        } else if (st.touch) {
+            touch_released(now);
+            dispatch(SELF, evt->type, evt->code, 0, true);
         }
-#endif
-        if ((st.armed && st.excursion <= st.cfg.tap_move) ||
-            (IS_ENABLED(CONFIG_TOUCAN_TOUCH_GESTURES_LOG_RIM) && st.touch)) {
-            on_move(evt->code, evt->value, evt->sync);
+        return;
+    case INPUT_EV_MSC:
+        if (evt->code < FINGER_CODE || evt->code >= FINGER_CODE + MAX_FINGERS) {
+            on_marker(evt->code, evt->value);
+            return;
         }
-        value = frame_value(evt, now);
+        if (st.touch) {
+            const int slot = evt->code - FINGER_CODE;
+            st.next[slot] = (struct point){(uint32_t)evt->value >> 16, evt->value & 0xFFFF};
+            st.next_mask |= BIT(slot);
+            if (evt->sync) {
+                on_fingers(now);
+            }
+        }
+        return;
+    case INPUT_EV_REL:
+        if (!st.touch) {
+            return;
+        }
+        if (evt->code == INPUT_REL_X) {
+            st.rel.x += evt->value;
+        } else if (evt->code == INPUT_REL_Y) {
+            st.rel.y += evt->value;
+        }
+        if (evt->sync) {
+            const struct point rel = st.rel;
+            st.rel = (struct point){0};
+            on_single_move(rel.x, rel.y, now);
+        }
+        return;
+    default:
+        return;
     }
-    forward(evt->type, evt->code, value, evt->sync);
 }
 
 /* Source callback registration. */
 INPUT_CALLBACK_DEFINE(SOURCE, source_event);
+
+/* ---------------------------------------------------------------- keyboard events */
+
+static int gesture_event_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *key = as_zmk_position_state_changed(eh);
+    if (key) {
+        if (key->state && key->position < TCN_GESTURE_FIRST_POSITION) {
+            last_key_ms = k_uptime_get_32();
+            key_seen = true;
+        }
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    /* The central reports level 0 for a peripheral that disconnects. */
+    const struct zmk_peripheral_battery_state_changed *battery =
+        as_zmk_peripheral_battery_state_changed(eh);
+    if (battery && battery->state_of_charge == 0) {
+        post_marker(MARKER_LOST, 0);
+    }
+#endif
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(toucan_gestures, gesture_event_listener);
+ZMK_SUBSCRIPTION(toucan_gestures, zmk_position_state_changed);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+ZMK_SUBSCRIPTION(toucan_gestures, zmk_peripheral_battery_state_changed);
 #endif
 
 /* ---------------------------------------------------------------- parameters (params_mutex) */
 
-#define GESTURE_RECORD_VERSION 2
+#define GESTURE_RECORD_VERSION 7
 
 struct gesture_record {
     uint16_t version;
     struct tcn_gesture_params params;
 };
 
-BUILD_ASSERT(sizeof(struct gesture_record) == 12, "gesture record layout changed");
+/* Version 6: the first numbers and flags of the lists. */
+struct gesture_record_v6 {
+    uint16_t version;
+    uint16_t numbers[14];
+    bool flags[16];
+};
+
+/* Versions 3 to 5: each one is a prefix of the next. Their swipe_move and zoom_step measured
+ * something else and are not taken over. */
+struct gesture_record_v5 {
+    uint16_t version;
+    uint16_t tap_ms, tap_move;
+    bool tap, two_finger_tap, scroll, scroll_reverse, zoom, swipe;
+    bool drag;
+    uint16_t drag_ms, swipe_move, zoom_step;
+};
+#define GESTURE_RECORD_V3_SIZE offsetof(struct gesture_record_v5, drag)
+#define GESTURE_RECORD_V4_SIZE offsetof(struct gesture_record_v5, drag_ms)
+
+BUILD_ASSERT(sizeof(struct gesture_record_v5) == 20 && GESTURE_RECORD_V3_SIZE == 12 &&
+                 GESTURE_RECORD_V4_SIZE == 14,
+             "old gesture record layout changed");
+BUILD_ASSERT(offsetof(struct tcn_gesture_params, flick_ms) ==
+                     sizeof(((struct gesture_record_v6 *)0)->numbers) &&
+                 offsetof(struct tcn_gesture_params, flick) -
+                         offsetof(struct tcn_gesture_params, tap) ==
+                     sizeof(((struct gesture_record_v6 *)0)->flags),
+             "new gesture parameters go to the end of their list");
+BUILD_ASSERT(sizeof(struct gesture_record) > sizeof(struct gesture_record_v6) &&
+                 sizeof(struct gesture_record_v6) > sizeof(struct gesture_record_v5),
+             "records are told apart by size");
 
 bool tcn_gestures_params_equal(const struct tcn_gesture_params *a,
                                const struct tcn_gesture_params *b) {
-    return a->tap == b->tap && a->tap_ms == b->tap_ms && a->tap_move == b->tap_move &&
-           a->rim == b->rim && a->rim_width == b->rim_width &&
-           a->rim_start_deg == b->rim_start_deg && a->rim_steps == b->rim_steps &&
-           a->rim_reverse == b->rim_reverse;
+#define COMPARE(name, ...)                                                                         \
+    if (a->name != b->name) {                                                                      \
+        return false;                                                                              \
+    }
+    TCN_GESTURE_NUMBERS(COMPARE)
+    TCN_GESTURE_FLAGS(COMPARE)
+#undef COMPARE
+    return true;
 }
 
 static void set_live(const struct tcn_gesture_params *params) {
@@ -707,8 +1112,6 @@ static int store(const struct tcn_gesture_params *params) {
     saved = *params;
     return 0;
 }
-
-void tcn_gestures_defaults(struct tcn_gesture_params *params) { *params = dt_defaults; }
 
 void tcn_gestures_get(struct tcn_gesture_params *current, struct tcn_gesture_params *stored) {
     k_mutex_lock(&params_mutex, K_FOREVER);
@@ -744,8 +1147,8 @@ int tcn_gestures_restore_defaults(void) {
     err = settings_delete(TOUCAN_SETTINGS_GESTURE);
 #endif
     if (!err) {
-        saved = dt_defaults;
-        set_live(&dt_defaults);
+        saved = defaults;
+        set_live(&defaults);
     }
     k_mutex_unlock(&params_mutex);
     return err;
@@ -757,7 +1160,7 @@ int tcn_gestures_switch(uint32_t op) {
     bool on;
     switch (op) {
     case TGS_TOG:
-        on = !(current.tap || current.rim);
+        on = !(current.tap || current.two_finger_tap);
         break;
     case TGS_ON:
         on = true;
@@ -769,24 +1172,18 @@ int tcn_gestures_switch(uint32_t op) {
         k_mutex_unlock(&params_mutex);
         return -EINVAL;
     }
-    current.tap = on;
-    current.rim = on && tcn_gestures_rim_available();
     struct tcn_gesture_params stored = saved;
-    stored.tap = current.tap;
-    stored.rim = current.rim;
+    current.tap = current.two_finger_tap = on;
+    stored.tap = stored.two_finger_tap = on;
     set_live(&current);
     int err = tcn_gestures_params_equal(&stored, &saved) ? 0 : store(&stored);
     k_mutex_unlock(&params_mutex);
-    LOG_INF("Touch gestures %s by key", on ? "on" : "off");
+    LOG_INF("Taps %s by key", on ? "on" : "off");
     if (err) {
         LOG_ERR("Storing the gesture settings failed: %d", err);
     }
     return err;
 }
-
-bool tcn_gestures_rim_available(void) { return RIM_BUILT; }
-
-bool tcn_gestures_rim_samples_seen(void) { return atomic_get(&aux_seen) != 0; }
 
 #if IS_ENABLED(CONFIG_SETTINGS)
 static bool in_range(uint32_t value, uint32_t min, uint32_t max) {
@@ -797,30 +1194,55 @@ static int load_params(const char *name, size_t len, settings_read_cb read_cb, v
     if (name && *name) {
         return -ENOENT;
     }
-    struct gesture_record record;
-    if (len != sizeof(record) || read_cb(cb_arg, &record, sizeof(record)) != sizeof(record)) {
-        LOG_WRN("Ignoring malformed gesture settings record");
+    union {
+        uint16_t version;
+        struct gesture_record now;
+        struct gesture_record_v6 v6;
+        struct gesture_record_v5 old;
+    } record = {0};
+    const uint16_t version = len == sizeof(record.now)       ? GESTURE_RECORD_VERSION
+                             : len == sizeof(record.v6)      ? 6
+                             : len == sizeof(record.old)     ? 5
+                             : len == GESTURE_RECORD_V4_SIZE ? 4
+                             : len == GESTURE_RECORD_V3_SIZE ? 3
+                                                             : 0;
+    if (!version || read_cb(cb_arg, &record, len) != len || record.version != version) {
+        LOG_WRN("Ignoring unknown gesture settings record");
         return 0;
     }
-    if (record.version != GESTURE_RECORD_VERSION) {
-        LOG_WRN("Ignoring gesture settings record version %u; using current defaults", record.version);
-        return 0;
+    struct tcn_gesture_params params = defaults;
+    if (version == GESTURE_RECORD_VERSION) {
+        params = record.now.params;
+    } else if (version == 6) {
+        memcpy(&params, record.v6.numbers, sizeof(record.v6.numbers));
+        memcpy((uint8_t *)&params + offsetof(struct tcn_gesture_params, tap), record.v6.flags,
+               sizeof(record.v6.flags));
+    } else {
+        params.tap_ms = record.old.tap_ms;
+        params.tap_move = record.old.tap_move;
+        params.tap = record.old.tap;
+        params.two_finger_tap = record.old.two_finger_tap;
+        params.scroll = record.old.scroll;
+        params.scroll_reverse = record.old.scroll_reverse;
+        params.zoom = record.old.zoom;
+        params.swipe = record.old.swipe;
+        if (version >= 4) {
+            params.drag = record.old.drag;
+        }
+        if (version >= 5) {
+            params.drag_ms = record.old.drag_ms;
+        }
     }
-#define CHECK(field, lo, hi)                                                                       \
-    if (!in_range(record.params.field, lo, hi)) {                                                  \
-        LOG_WRN("Ignoring gesture settings: invalid " #field);                                     \
+#define CHECK(name, lo, hi, def)                                                                   \
+    if (!in_range(params.name, lo, hi)) {                                                          \
+        LOG_WRN("Ignoring gesture settings: invalid " #name);                                      \
         return 0;                                                                                  \
     }
-    TCN_GESTURE_TAP_RANGES(CHECK)
-    TCN_GESTURE_RIM_RANGES(CHECK)
+    TCN_GESTURE_NUMBERS(CHECK)
 #undef CHECK
-    if (record.params.rim && !tcn_gestures_rim_available()) {
-        LOG_WRN("Stored rim scroll is not built here; loading the rest");
-        record.params.rim = false;
-    }
     k_mutex_lock(&params_mutex, K_FOREVER);
-    saved = record.params;
-    set_live(&record.params);
+    saved = params;
+    set_live(&params);
     k_mutex_unlock(&params_mutex);
     return 0;
 }
@@ -828,11 +1250,14 @@ static int load_params(const char *name, size_t len, settings_read_cb read_cb, v
 SETTINGS_STATIC_HANDLER_DEFINE(tcn_gst, TOUCAN_SETTINGS_GESTURE, NULL, load_params, NULL, NULL);
 #endif
 
-DEVICE_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL,
+static int gestures_init(const struct device *dev) {
+    saved = defaults;
+    set_live(&defaults);
+    return 0;
+}
+
+DEVICE_DT_INST_DEFINE(0, gestures_init, NULL, NULL, NULL, POST_KERNEL,
                       CONFIG_TOUCAN_TOUCH_GESTURES_INIT_PRIORITY, NULL);
 
-#if DT_NODE_HAS_PROP(NODE, wheel_device)
-/* Rim scroll output: its listener (no processors) turns REL_WHEEL into HID scroll. */
-DEVICE_DT_DEFINE(DT_PHANDLE(NODE, wheel_device), NULL, NULL, NULL, NULL, POST_KERNEL,
+DEVICE_DT_DEFINE(DT_PHANDLE(NODE, output_device), NULL, NULL, NULL, NULL, POST_KERNEL,
                  CONFIG_TOUCAN_TOUCH_GESTURES_INIT_PRIORITY, NULL);
-#endif
